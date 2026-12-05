@@ -115,27 +115,57 @@ public class ChannelManager
                IsNichanValue(nichanValue);
     }
 
-    // 統合ソースが元ソースを使うときの取得（なければ作って動かす）
-    private UpstreamChannelBase AcquireSourceChannel(string key)
+    // チャンネルの取得（作成・開始）と停止判定を直列にするロック。
+    // これがないと「受信者 0 を確認 → 削除・停止」の間に新しいセッションが古いインスタンスを受け取り、
+    // 止まったチャンネルにつながったり、_channels に無いインスタンスが動き続けたりする
+    private readonly object _lifecycleLock = new();
+
+    // チャンネルを取得して動かし、参照を 1 つ持つ。使い終わったら ReleaseChannel で返す。
+    // 参照を持っている間は ReleaseIfIdle で止められない
+    private UpstreamChannelBase AcquireChannel(string key, string upstreamValue)
     {
-        var upstream = GetOrCreateChannel(key, GetUpstreamValue(key) ?? "");
-        upstream.EnsureRunning();
-        return upstream;
+        lock (_lifecycleLock)
+        {
+            var upstream = GetOrCreateChannel(key, upstreamValue);
+            upstream.AddSessionRef();
+            upstream.EnsureRunning();
+            return upstream;
+        }
     }
 
-    // 受信者も購読者もいなくなった通常チャンネルを止める（監視専用チャンネルは止めない）
+    // AcquireChannel で得た参照を返す。stopIfIdle なら、受信者も参照もなくなったチャンネルを止める
+    private void ReleaseChannel(string key, UpstreamChannelBase upstream, bool stopIfIdle)
+    {
+        lock (_lifecycleLock) upstream.ReleaseSessionRef();
+        if (stopIfIdle) ReleaseIfIdle(key);
+    }
+
+    // 統合ソースが元ソースを使うときの取得（なければ作って動かす）。参照を 1 つ持つ
+    private UpstreamChannelBase AcquireSourceChannel(string key) =>
+        AcquireChannel(key, GetUpstreamValue(key) ?? "");
+
+    // 受信者も購読者も参照もなくなった通常チャンネルを止める（監視専用チャンネルは止めない）
     private void ReleaseIfIdle(string key)
     {
-        if (_channels.TryGetValue(key, out var upstream) &&
-            upstream.ClientCount == 0 && !upstream.IsMonitored &&
-            _channels.TryRemove(new KeyValuePair<string, UpstreamChannelBase>(key, upstream)))
-            _ = upstream.StopAsync();
+        UpstreamChannelBase? stopped = null;
+        lock (_lifecycleLock)
+        {
+            if (_channels.TryGetValue(key, out var upstream) &&
+                upstream.ClientCount == 0 && upstream.SessionRefs == 0 && !upstream.IsMonitored &&
+                _channels.TryRemove(new KeyValuePair<string, UpstreamChannelBase>(key, upstream)))
+                stopped = upstream;
+        }
+        if (stopped != null)
+            _ = stopped.StopAsync();
     }
 
     public async Task HandleWatchSessionAsync(string channel, WebSocket ws, CancellationToken ct)
     {
         _metrics.WatchConnected();
         string? canonical = null;
+        // 初期応答（room）を返すまでの間だけ持つ参照。watch セッション自体は受信者に数えないので、
+        // その後は投稿のたびにチャンネルを引き直す（コメント接続のつなぎ直しでインスタンスが替わることがある）
+        UpstreamChannelBase? handshakeUpstream = null;
         try
         {
             canonical = ResolveChannel(channel)!;
@@ -148,8 +178,7 @@ public class ChannelManager
             var watchIdleTimeoutSec = Math.Max(watchKeepIntervalSec * 2,
                 _config.GetValue<int>("CacheServer:WatchIdleTimeoutSeconds", 90));
             var watchIdleTimeout = TimeSpan.FromSeconds(watchIdleTimeoutSec);
-            var upstream = GetOrCreateChannel(canonical, upstreamValue);
-            upstream.EnsureRunning();
+            var upstream = handshakeUpstream = AcquireChannel(canonical, upstreamValue);
             var threadId = upstream.GetDownstreamThreadId(channel);
             // 上流の実際の vposBaseTime があればそれを使う（vpos 計算が正確になる）
             var upstreamVposBase = upstream.VposBaseTime;
@@ -212,6 +241,11 @@ public class ChannelManager
                 $$$"""{"type":"room","data":{"messageServer":{"uri":"{{{commentUri}}}"},"threadId":"{{{threadId}}}","yourPostKey":"","vposBaseTime":"{{{vposBase}}}"}}""",
                 ct);
 
+            // 以降は upstream を使わない（投稿ごとに AcquireChannel で引き直す）。
+            // 止めるかどうかの判断はセッション終了時の ReleaseIfIdle に任せる
+            ReleaseChannel(canonical, upstream, stopIfIdle: false);
+            handshakeUpstream = null;
+
             // メッセージループ: keepSeat は生存確認、postComment は上流に転送
             try
             {
@@ -247,59 +281,69 @@ public class ChannelManager
                     if (msgType == "postComment")
                     {
                         _metrics.RecordPostAttempt();
-                        var isLocalPostTarget = isLocalStream || upstream.IsLocalFallbackActive;
-                        if (isLocalPostTarget)
-                            commentable = true;
-                        if (isLocalPostTarget && DateTimeOffset.UtcNow - lastLocalPostUtc < localPostInterval)
+                        // セッション開始時のインスタンスを使い続けると、コメント接続がつなぎ直されて
+                        // チャンネルが作り直されたあと、止まった古いインスタンスへ投稿してしまう
+                        var postUpstream = AcquireChannel(canonical, upstreamValue);
+                        try
                         {
-                            await ws.SendAsync(
-                                "{\"type\":\"error\",\"data\":{\"code\":\"POST_TOO_FAST\"}}"u8.ToArray(),
-                                WebSocketMessageType.Text, true, ct);
-                            _metrics.RecordPostResult("POST_TOO_FAST");
-                            continue;
-                        }
-                        if (!isLocalPostTarget && DateTimeOffset.UtcNow - lastNicovideoPostUtc < nicovideoPostInterval)
-                        {
-                            await ws.SendAsync(
-                                "{\"type\":\"error\",\"data\":{\"code\":\"POST_TOO_FAST\"}}"u8.ToArray(),
-                                WebSocketMessageType.Text, true, ct);
-                            _metrics.RecordPostResult("POST_TOO_FAST");
-                            continue;
-                        }
+                            var isLocalPostTarget = isLocalStream || postUpstream.IsLocalFallbackActive;
+                            if (isLocalPostTarget)
+                                commentable = true;
+                            if (isLocalPostTarget && DateTimeOffset.UtcNow - lastLocalPostUtc < localPostInterval)
+                            {
+                                await ws.SendAsync(
+                                    "{\"type\":\"error\",\"data\":{\"code\":\"POST_TOO_FAST\"}}"u8.ToArray(),
+                                    WebSocketMessageType.Text, true, ct);
+                                _metrics.RecordPostResult("POST_TOO_FAST");
+                                continue;
+                            }
+                            if (!isLocalPostTarget && DateTimeOffset.UtcNow - lastNicovideoPostUtc < nicovideoPostInterval)
+                            {
+                                await ws.SendAsync(
+                                    "{\"type\":\"error\",\"data\":{\"code\":\"POST_TOO_FAST\"}}"u8.ToArray(),
+                                    WebSocketMessageType.Text, true, ct);
+                                _metrics.RecordPostResult("POST_TOO_FAST");
+                                continue;
+                            }
 
-                        if (!commentable)
-                        {
-                            _logger.LogWarning("[{Ch}] commentable=false のため投稿を拒否", channel);
-                            _metrics.RecordPostResult("COMMENT_POST_NOT_ALLOWED");
-                            continue;
-                        }
+                            if (!commentable)
+                            {
+                                _logger.LogWarning("[{Ch}] commentable=false のため投稿を拒否", channel);
+                                _metrics.RecordPostResult("COMMENT_POST_NOT_ALLOWED");
+                                continue;
+                            }
 
-                        ReadOnlyMemory<byte> response;
-                        var watchTarget = upstream.WatchTarget;
-                        if (!isLocalPostTarget && !string.IsNullOrEmpty(clientCookie) && !string.IsNullOrEmpty(watchTarget))
-                        {
-                            // per-client NicoNico セッション経由で投稿
-                            _logger.LogDebug("[{Ch}] per-client投稿: target={T}", channel, watchTarget);
-                            response = await PostViaNicovideoAsync(
-                                watchTarget, clientCookie, msgBytes.AsMemory(0, msgLen), _logger, channel, ct);
-                        }
-                        else
-                        {
-                            // 共有 upstream セッション経由で投稿（NX-Jikkyo 等）
-                            var postJson = isLocalPostTarget
-                                ? AddLocalUserId(msgBytes.AsMemory(0, msgLen), localUserId)
-                                : msgBytes.AsMemory(0, msgLen);
-                            response = await upstream.PostCommentAsync(postJson, ct);
-                        }
-                        if (isLocalPostTarget)
-                            lastLocalPostUtc = DateTimeOffset.UtcNow;
-                        else
-                            lastNicovideoPostUtc = DateTimeOffset.UtcNow;
+                            ReadOnlyMemory<byte> response;
+                            var watchTarget = postUpstream.WatchTarget;
+                            if (!isLocalPostTarget && !string.IsNullOrEmpty(clientCookie) && !string.IsNullOrEmpty(watchTarget))
+                            {
+                                // per-client NicoNico セッション経由で投稿
+                                _logger.LogDebug("[{Ch}] per-client投稿: target={T}", channel, watchTarget);
+                                response = await PostViaNicovideoAsync(
+                                    watchTarget, clientCookie, msgBytes.AsMemory(0, msgLen), _logger, channel, ct);
+                            }
+                            else
+                            {
+                                // 共有 upstream セッション経由で投稿（NX-Jikkyo 等）
+                                var postJson = isLocalPostTarget
+                                    ? AddLocalUserId(msgBytes.AsMemory(0, msgLen), localUserId)
+                                    : msgBytes.AsMemory(0, msgLen);
+                                response = await postUpstream.PostCommentAsync(postJson, ct);
+                            }
+                            if (isLocalPostTarget)
+                                lastLocalPostUtc = DateTimeOffset.UtcNow;
+                            else
+                                lastNicovideoPostUtc = DateTimeOffset.UtcNow;
 
-                        _metrics.RecordPostResult(ParsePostResultCode(response));
-                        _logger.LogDebug("[{Ch}] postComment応答: {R}", channel,
-                            Encoding.UTF8.GetString(response.Span));
-                        await ws.SendAsync(response, WebSocketMessageType.Text, true, ct);
+                            _metrics.RecordPostResult(ParsePostResultCode(response));
+                            _logger.LogDebug("[{Ch}] postComment応答: {R}", channel,
+                                Encoding.UTF8.GetString(response.Span));
+                            await ws.SendAsync(response, WebSocketMessageType.Text, true, ct);
+                        }
+                        finally
+                        {
+                            ReleaseChannel(canonical, postUpstream, stopIfIdle: false);
+                        }
                     }
                 }
             }
@@ -321,6 +365,9 @@ public class ChannelManager
         finally
         {
             _metrics.WatchDisconnected();
+            // 初期応答の途中で終わった場合は、ここで参照を返す
+            if (canonical != null && handshakeUpstream != null)
+                ReleaseChannel(canonical, handshakeUpstream, stopIfIdle: false);
             // /watch だけつないで /comment に来なかった場合も、開始したチャンネルを残さない
             // （統合ソースが残ると、元の 5ch・避難所を購読したまま取得を続けてしまう）
             if (canonical != null) ReleaseIfIdle(canonical);
@@ -346,12 +393,14 @@ public class ChannelManager
     {
         _metrics.CommentConnected();
         string? canonical = null;
+        UpstreamChannelBase? upstream = null;
         try
         {
             canonical = ResolveChannel(channel)!;
             var upstreamValue = GetUpstreamValue(canonical) ?? "";
-            var upstream = GetOrCreateChannel(canonical, upstreamValue);
-            upstream.EnsureRunning();
+            // セッションの間ずっと参照を持つ。クライアントとして登録されるまでの間
+            // （初期メッセージの送信中など）に、ほかのセッションの終了で止められないようにする
+            upstream = AcquireChannel(canonical, upstreamValue);
 
             await upstream.AddClientAndWaitAsync(ws, channel, ct);
         }
@@ -360,7 +409,10 @@ public class ChannelManager
             _metrics.CommentDisconnected();
             // 監視専用チャンネルは停止しない。クライアントが全員切断した通常チャンネルは停止
             // （セッションが例外で終わったときも止め損ねないよう finally で行う）
-            if (canonical != null) ReleaseIfIdle(canonical);
+            if (canonical != null && upstream != null)
+                ReleaseChannel(canonical, upstream, stopIfIdle: true);
+            else if (canonical != null)
+                ReleaseIfIdle(canonical);
         }
     }
 
@@ -381,9 +433,12 @@ public class ChannelManager
         if (canonical == null) return;
         var upstreamValue = GetUpstreamValue(canonical);
         if (string.IsNullOrEmpty(upstreamValue)) return;
-        var upstream = GetOrCreateChannel(canonical, upstreamValue);
-        upstream.IsMonitored = true;
-        upstream.EnsureRunning();
+        lock (_lifecycleLock)
+        {
+            var upstream = GetOrCreateChannel(canonical, upstreamValue);
+            upstream.IsMonitored = true;
+            upstream.EnsureRunning();
+        }
     }
 
     public (bool Running, string Type, string? CurrentTarget, int Force, int Viewers, long TotalComments, long LastResNo) GetChannelFullStats(string channel)
@@ -513,7 +568,7 @@ public class ChannelManager
             {
                 // 統合ソースのコメントは元ソース側で保存済みなので、ここでは保存しない
                 return new MergedSourceChannel(channel, threadId, refugeKey, nichanKey,
-                    AcquireSourceChannel, ReleaseIfIdle,
+                    AcquireSourceChannel, ReleaseChannel, ReleaseIfIdle,
                     _nichanHttp.Options.HistoryDuration, _nichanHttp.Options.HistoryLimit,
                     _config, _loggerFactory.CreateLogger<MergedSourceChannel>(), _metrics);
             }
