@@ -49,6 +49,7 @@ type ViewMode = 'watch' | 'schedule'
 let viewMode: ViewMode = 'watch'
 let schedule: ScheduleResponse | null = null
 let scheduleLoading = false
+let scheduleFetchEpoch = 0
 let schedulePendingDate: string | null = null
 let scheduleSelectedDate: string | null = null
 let scheduleDateRange: ScheduleDateRange = { earliestDate: null, latestDate: null }
@@ -814,6 +815,8 @@ function doLogout() {
   cookieStatus.className = 'cookie-none'
   loginBtn.textContent = 'ログイン'
   updatePostArea()
+  if (selectedChannel && !manualDisconnected && isSelectedAccountlessPostSource())
+    connectWatchWs(selectedChannel)
 }
 
 async function doLogin() {
@@ -1001,6 +1004,9 @@ function handleChannelsStreamMessage(message: ChannelsStreamMessage) {
   renderChannelList()
   updateProgramBanner()
   updateStageInfo()
+  updatePostArea()
+  if (selectedChannel && !manualDisconnected && !watchWs && (userCookie || isSelectedAccountlessPostSource()))
+    connectWatchWs(selectedChannel)
 }
 
 function applyChannelStats(stats: Array<{ video: string; force: number; viewers: number; comments: number; lastResNo: number; sources?: ChannelSource[] }>) {
@@ -1303,7 +1309,7 @@ async function fetchScheduleDateRange() {
 }
 
 async function fetchSchedule(date?: string) {
-  if (scheduleLoading) return
+  const epoch = ++scheduleFetchEpoch
   scheduleLoading = true
   if (!schedule)
     scheduleStatus.textContent = '番組表データ取得中…'
@@ -1314,6 +1320,7 @@ async function fetchSchedule(date?: string) {
     const res = await fetch(url)
     if (!res.ok) throw new Error(await res.text())
     const next = await res.json() as ScheduleResponse
+    if (epoch !== scheduleFetchEpoch) return
     if (date != null) {
       schedule = next
       scheduleSelectedDate = date
@@ -1327,9 +1334,11 @@ async function fetchSchedule(date?: string) {
     updateScheduleDateNav()
     renderSchedule()
   } catch {
+    if (epoch !== scheduleFetchEpoch) return
     scheduleStatus.textContent = '取得失敗'
   } finally {
-    scheduleLoading = false
+    if (epoch === scheduleFetchEpoch)
+      scheduleLoading = false
   }
 }
 

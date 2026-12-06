@@ -88,6 +88,7 @@ export class CommentOverlay {
       this.rafId = null
     }
     this.active = []
+    this.canvas.remove()
   }
 
   private resize() {
