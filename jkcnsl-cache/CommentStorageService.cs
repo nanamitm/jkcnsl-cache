@@ -44,8 +44,8 @@ public sealed class CommentStorageService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        // .NET 8 の BackgroundService は最初の await までを起動処理の中で同期実行する。
-        // DB を開く・古い行を消すといった重い処理で起動を止めないよう、先に制御を返す。
+        // .NET 9 以前の BackgroundService は最初の await までを起動処理の中で同期実行していた（.NET 10 からは全体が別スレッド）。
+        // どの版でも DB を開く・古い行を消すといった重い処理で起動を止めないよう、先に制御を返しておく。
         await Task.Yield();
 
         // DB を開けない（ディスク・権限など）ときもサーバー全体は止めず、時間を置いてやり直す。

@@ -117,23 +117,25 @@ echo "deploy ディレクトリ: $DEPLOY_DIR"
 export DEBIAN_FRONTEND=noninteractive
 
 install_dotnet_sdk() {
-    if command -v dotnet &>/dev/null && dotnet --list-sdks 2>/dev/null | grep -q '^8\.'; then
-        echo ".NET SDK 8.x は既にインストール済みです"
+    # サーバーは .NET 10 向け。8.x など別の版だけが入っている環境では 10.0 を追加で入れる
+    if command -v dotnet &>/dev/null && dotnet --list-sdks 2>/dev/null | grep -q '^10\.'; then
+        echo ".NET SDK 10.x は既にインストール済みです"
         return
     fi
 
-    echo ".NET SDK 8.0 を APT からインストールします"
-    if apt-get install -y dotnet-sdk-8.0; then
+    echo ".NET SDK 10.0 を APT からインストールします"
+    apt-get update
+    if apt-get install -y dotnet-sdk-10.0; then
         return
     fi
 
-    echo "APT で dotnet-sdk-8.0 が見つからないため dotnet-install.sh にフォールバックします"
+    echo "APT で dotnet-sdk-10.0 が見つからないため dotnet-install.sh にフォールバックします"
     apt-get install -y ca-certificates curl
     local installer
     installer="$(mktemp)"
     curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$installer"
     mkdir -p /opt/dotnet
-    bash "$installer" --channel 8.0 --install-dir /opt/dotnet
+    bash "$installer" --channel 10.0 --install-dir /opt/dotnet
     rm -f "$installer"
     ln -sf /opt/dotnet/dotnet /usr/local/bin/dotnet
     export DOTNET_ROOT=/opt/dotnet

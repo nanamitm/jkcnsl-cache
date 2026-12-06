@@ -70,6 +70,36 @@ fi
 
 # --- 2. ビルド（失敗したらここで止まる。サービスはまだ止めていない）---
 echo "[2/5] ビルド中..."
+# setup.sh と同じ処理（update.sh だけを別の場所へコピーして使うこともあるので、ここにも持つ）
+install_dotnet_sdk() {
+    # サーバーは .NET 10 向け。8.x など別の版だけが入っている環境では 10.0 を追加で入れる
+    if command -v dotnet &>/dev/null && dotnet --list-sdks 2>/dev/null | grep -q '^10\.'; then
+        echo ".NET SDK 10.x は既にインストール済みです"
+        return
+    fi
+
+    echo ".NET SDK 10.0 を APT からインストールします"
+    apt-get update
+    if apt-get install -y dotnet-sdk-10.0; then
+        return
+    fi
+
+    echo "APT で dotnet-sdk-10.0 が見つからないため dotnet-install.sh にフォールバックします"
+    apt-get install -y ca-certificates curl
+    local installer
+    installer="$(mktemp)"
+    curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$installer"
+    mkdir -p /opt/dotnet
+    bash "$installer" --channel 10.0 --install-dir /opt/dotnet
+    rm -f "$installer"
+    ln -sf /opt/dotnet/dotnet /usr/local/bin/dotnet
+    export DOTNET_ROOT=/opt/dotnet
+    export PATH="/opt/dotnet:$PATH"
+    dotnet --info
+}
+export DEBIAN_FRONTEND=noninteractive
+install_dotnet_sdk
+
 PUBLISH_DIR="$(mktemp -d /tmp/jkcnsl-cache-publish.XXXXXX)"
 trap 'rm -rf "$PUBLISH_DIR"' EXIT
 dotnet publish "$PROJECT_CSPROJ" \
