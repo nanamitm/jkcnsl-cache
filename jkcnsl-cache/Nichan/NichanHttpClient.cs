@@ -37,31 +37,86 @@ public sealed class NichanHttpClient : IDisposable
     public NichanOptions Options => _options;
     public NichanStats Stats { get; } = new();
 
+    // リダイレクトをたどる回数の上限
+    private const int MaxRedirects = 5;
+
     public NichanHttpClient(IConfiguration config, ILogger<NichanHttpClient> logger)
+        : this(NichanOptions.FromConfiguration(config), CreateHandler(), logger)
     {
-        _options = NichanOptions.FromConfiguration(config);
+    }
+
+    // テスト用: 送信先のハンドラを差し替える
+    internal NichanHttpClient(NichanOptions options, HttpMessageHandler handler, ILogger<NichanHttpClient> logger)
+    {
+        _options = options;
         _logger = logger;
         _concurrency = new SemaphoreSlim(_options.MaxConcurrentRequests);
-        // dat の差分取得（Range）はバイト位置で行うため、自動展開はしない
-        _client = new HttpClient(new SocketsHttpHandler
-        {
-            AutomaticDecompression = DecompressionMethods.None,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-            UseCookies = false,
-        })
+        _client = new HttpClient(handler)
         {
             Timeout = TimeSpan.FromSeconds(30),
         };
         _client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", _options.UserAgent);
     }
 
+    private static SocketsHttpHandler CreateHandler() => new()
+    {
+        // dat の差分取得（Range）はバイト位置で行うため、自動展開はしない
+        AutomaticDecompression = DecompressionMethods.None,
+        // リダイレクトは SendAsync で 1 回ずつたどる。自動でたどると、リダイレクト先のホストに
+        // 間隔の制限や 401/403 による停止がかからず、5ch 以外のホストへも行ってしまう
+        AllowAutoRedirect = false,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        UseCookies = false,
+    };
+
     public DateTimeOffset? GetBlockedUntil(string host) =>
         _hosts.TryGetValue(host, out var state) && state.BlockedUntil > DateTimeOffset.UtcNow
             ? state.BlockedUntil
             : null;
 
-    // 呼び出し側でレスポンスを Dispose すること
+    // 呼び出し側でレスポンスを Dispose すること。
+    // リダイレクトは 1 回ずつここを通してたどる（どのホストへの要求にも間隔の制限と停止の確認がかかる）。
+    // 行き先は 5ch のホストか元と同じホストに限る。最終的な URL は response.RequestMessage.RequestUri で分かる
     public async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    {
+        var originalHost = request.RequestUri!.Host;
+        var current = request;
+        for (var redirects = 0; ; redirects++)
+        {
+            var response = await SendOnceAsync(current, ct);
+            if (!IsRedirect(response.StatusCode))
+                return response;
+
+            var location = response.Headers.Location;
+            response.Dispose();
+            if (location == null)
+                throw new NichanException($"リダイレクト先がありません: {current.RequestUri}");
+            if (redirects >= MaxRedirects)
+                throw new NichanException($"リダイレクトが多すぎます: {request.RequestUri}");
+            var target = location.IsAbsoluteUri ? location : new Uri(current.RequestUri!, location);
+            if (target.Scheme != Uri.UriSchemeHttp && target.Scheme != Uri.UriSchemeHttps)
+                throw new NichanException($"リダイレクト先が http(s) ではありません: {target}");
+            if (!NichanThreadAddress.Is5chHost(target.Host) &&
+                !target.Host.Equals(originalHost, StringComparison.OrdinalIgnoreCase))
+                throw new NichanException($"5ch 以外へのリダイレクトはたどりません: {target}");
+            current = CloneForRedirect(current, target);
+        }
+    }
+
+    private static bool IsRedirect(HttpStatusCode code) =>
+        code is HttpStatusCode.MovedPermanently or HttpStatusCode.Found or HttpStatusCode.SeeOther
+            or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect;
+
+    // 5ch への要求はすべて本文なしの GET なので、ヘッダー（Range・If-Modified-Since）だけ引き継ぐ
+    private static HttpRequestMessage CloneForRedirect(HttpRequestMessage source, Uri target)
+    {
+        var clone = new HttpRequestMessage(HttpMethod.Get, target);
+        foreach (var header in source.Headers)
+            clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        return clone;
+    }
+
+    private async Task<HttpResponseMessage> SendOnceAsync(HttpRequestMessage request, CancellationToken ct)
     {
         var host = request.RequestUri!.Host;
         var state = _hosts.GetOrAdd(host, _ => new HostState());

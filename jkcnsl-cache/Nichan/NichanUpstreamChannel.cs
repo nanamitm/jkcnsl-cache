@@ -226,6 +226,13 @@ public sealed class NichanUpstreamChannel : UpstreamChannelBase
                     _logger.LogWarning("[{Channel}] 5ch スレ一覧の取得に失敗しました: {Message}", _channel, ex.Message);
                     SetStatus("error", ex.Message, CurrentTarget);
                 }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // ここから例外を出すとループごと作り直しになり、追跡状態を捨てて
+                    // InitialBacklog 分のレスを流し直す（受信中のクライアントには二重に届く）ので、続行する
+                    _logger.LogError(ex, "[{Channel}] 5ch スレ一覧の処理で想定外のエラーが起きました", _channel);
+                    SetStatus("error", ex.Message, CurrentTarget);
+                }
             }
 
             ThreadState[] targets;
@@ -332,8 +339,9 @@ public sealed class NichanUpstreamChannel : UpstreamChannelBase
             }
             return;
         }
-        catch (NichanException ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // 想定外の例外（NichanException 以外）も取得失敗として扱い、待ってから取り直す
             lock (_lock)
             {
                 state.Failures++;
@@ -341,8 +349,12 @@ public sealed class NichanUpstreamChannel : UpstreamChannelBase
                     TimeSpan.FromSeconds(Math.Min(300, 5 * Math.Pow(2, Math.Min(state.Failures, 6))));
                 state.Error = ex.Message;
             }
-            _logger.LogWarning("[{Channel}] 5ch dat の取得に失敗しました: {Uri} {Message}",
-                _channel, state.Loader.Address.ThreadUri, ex.Message);
+            if (ex is NichanException)
+                _logger.LogWarning("[{Channel}] 5ch dat の取得に失敗しました: {Uri} {Message}",
+                    _channel, state.Loader.Address.ThreadUri, ex.Message);
+            else
+                _logger.LogError(ex, "[{Channel}] 5ch dat の処理で想定外のエラーが起きました: {Uri}",
+                    _channel, state.Loader.Address.ThreadUri);
             return;
         }
 
@@ -404,8 +416,19 @@ public sealed class NichanUpstreamChannel : UpstreamChannelBase
                 while (_pending.TryPeek(out var item, out var priority) && priority.Due <= now)
                 {
                     _pending.Dequeue();
+                    byte[] message;
+                    try
+                    {
+                        message = CreateChatJson(Interlocked.Read(ref _nextNo) + 1, item, now);
+                    }
+                    catch (Exception ex)
+                    {
+                        // 1 件の変換失敗で配信ループが止まる（以後のレスが流れなくなる）のを防ぐ
+                        _logger.LogError(ex, "[{Channel}] 5ch レスの変換に失敗したため捨てます: {Thread} #{ResNo}",
+                            _channel, item.ThreadId, item.ResNo);
+                        continue;
+                    }
                     var no = Interlocked.Increment(ref _nextNo);
-                    var message = CreateChatJson(no, item, now);
                     _history.Enqueue((now, message));
                     // さかのぼって流すレス（配信予定時刻が過去）は、その予定時刻で勢いに数える
                     RecordComment(no, item.Due);
@@ -415,7 +438,16 @@ public sealed class NichanUpstreamChannel : UpstreamChannelBase
             }
             if (messages == null) continue;
             foreach (var message in messages)
-                await BroadcastAsync(message);
+            {
+                try
+                {
+                    await BroadcastAsync(message);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogError(ex, "[{Channel}] 5ch レスの配信に失敗しました", _channel);
+                }
+            }
         }
     }
 

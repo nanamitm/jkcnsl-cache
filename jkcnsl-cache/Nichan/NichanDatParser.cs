@@ -74,7 +74,13 @@ public static partial class NichanDatParser
         if (text.Length == 0)
             return null;
         if (text.Length > maxLength)
-            text = text[..(maxLength - 1)] + "…";
+        {
+            // サロゲートペア（絵文字など）の途中で切ると、単独のサロゲートが残って文字化けする
+            var cut = maxLength - 1;
+            if (char.IsHighSurrogate(text[cut - 1]))
+                cut--;
+            text = text[..cut] + "…";
+        }
         return text;
     }
 
@@ -112,11 +118,11 @@ public static partial class NichanDatParser
     public static NichanSubjectEntry? ParseSubjectLine(string line)
     {
         var m = SubjectRegex().Match(line);
-        if (!m.Success)
+        if (!m.Success ||
+            !int.TryParse(m.Groups["count"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var count))
             return null;
         var title = WebUtility.HtmlDecode(m.Groups["title"].Value).Trim();
-        return new NichanSubjectEntry(m.Groups["key"].Value, title,
-            int.Parse(m.Groups["count"].Value, CultureInfo.InvariantCulture));
+        return new NichanSubjectEntry(m.Groups["key"].Value, title, count);
     }
 
     [GeneratedRegex(@"(?<y>\d{4})/(?<mo>\d{1,2})/(?<d>\d{1,2})(?:\([^)]*\))?\s*(?<h>\d{1,2}):(?<mi>\d{2}):(?<s>\d{2})(?:\.(?<f>\d+))?")]
