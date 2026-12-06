@@ -25,11 +25,20 @@ public class ChannelMonitorService : IHostedService
     private readonly TimeSpan _fallbackStuckThreshold;
     private readonly Dictionary<string, DateTimeOffset> _lastWatchdogRestartAt = new();
 
-    public Task StartAsync(CancellationToken ct)
+    // StartAsync の引数は「起動の中断」用で、アプリ停止時にはキャンセルされない。
+    // 各ループは停止時に止める必要があるので、このサービス専用のトークンを渡す。
+    private readonly CancellationTokenSource _stoppingCts = new();
+    private Task[] _loops = [];
+
+    public Task StartAsync(CancellationToken cancellationToken)
     {
-        _ = RunWithRestartAsync("SearchLoop", () => _searchService.RunAsync(ct), ct);
-        _ = RunWithRestartAsync("ChannelStartup", () => StartChannelsAsync(ct), ct);
-        _ = RunWithRestartAsync("FallbackWatchdog", () => RunFallbackWatchdogAsync(ct), ct);
+        var ct = _stoppingCts.Token;
+        _loops =
+        [
+            RunWithRestartAsync("SearchLoop", () => _searchService.RunAsync(ct), ct),
+            RunWithRestartAsync("ChannelStartup", () => StartChannelsAsync(ct), ct),
+            RunWithRestartAsync("FallbackWatchdog", () => RunFallbackWatchdogAsync(ct), ct),
+        ];
         return Task.CompletedTask;
     }
 
@@ -122,7 +131,16 @@ public class ChannelMonitorService : IHostedService
         }
     }
 
-    public Task StopAsync(CancellationToken ct) => _channelManager.StopMonitoredAsync();
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        // 先にループを止める。止めないと、チャンネルを止めた後にウォッチドッグが再起動したり、
+        // 起動途中（3秒ずつずらして接続中）の残りのチャンネルが開始されたりする。
+        await _stoppingCts.CancelAsync();
+        try { await Task.WhenAll(_loops).WaitAsync(cancellationToken); }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { _logger.LogWarning(ex, "[ChannelMonitor] ループの停止中に例外が発生しました"); }
+        await _channelManager.StopMonitoredAsync();
+    }
 
     // 5ch（"5ch:"）はポーリング型でアクセスが視聴者数に依存しないため常時監視せず、
     // コメントクライアントが接続している間だけ取得する。

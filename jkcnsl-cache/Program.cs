@@ -1,9 +1,11 @@
 using jkcnsl_cache;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using System.Globalization;
 using System.Net.WebSockets;
 using System.Security;
-using System.Security.Cryptography;
 using System.Text;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Configuration.AddJsonFile("local/appsettings.json", optional: true, reloadOnChange: true);
@@ -37,6 +39,38 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<CommentStorageServ
 builder.Services.AddHostedService(sp => sp.GetRequiredService<jkcnsl_cache.Nichan.NichanMomentumService>());
 builder.Services.AddOutputCache();
 
+// ニコニコログイン API の回数制限（クライアント IP ごと）。
+// 認証なしで呼べるため、制限がないとこのサーバーがログイン試行の踏み台にされ、
+// サーバーの IP がニコニコ側で制限される恐れがある。
+const string LoginRateLimitPolicy = "login";
+var loginPermitLimit = Math.Max(1, builder.Configuration.GetValue("CacheServer:LoginRateLimit:PermitLimit", 10));
+var loginWindow = TimeSpan.FromSeconds(Math.Max(1,
+    builder.Configuration.GetValue("CacheServer:LoginRateLimit:WindowSeconds", 300)));
+builder.Services.AddRateLimiter(o =>
+{
+    o.AddPolicy(LoginRateLimitPolicy, ctx => RateLimitPartition.GetFixedWindowLimiter(
+        PublicApiGuards.ClientKey(ctx),
+        _ => new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = loginPermitLimit,
+            Window = loginWindow,
+            QueueLimit = 0,
+        }));
+    o.OnRejected = async (ctx, ct) =>
+    {
+        ctx.HttpContext.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        if (ctx.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+            ctx.HttpContext.Response.Headers.RetryAfter = ((int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+        await ctx.HttpContext.Response.WriteAsJsonAsync(
+            new { error = "ログインの試行回数が多すぎます。しばらく待ってから再度お試しください" }, ct);
+    };
+});
+
+// 勢いリスト WebSocket の同時接続数の上限（全体・クライアント IP ごと。0 以下で無制限）
+builder.Services.AddSingleton(new ConnectionLimiter(
+    builder.Configuration.GetValue("CacheServer:ChannelsStreamMaxConnections", 2000),
+    builder.Configuration.GetValue("CacheServer:ChannelsStreamMaxConnectionsPerClient", 20)));
+
 var bindAddress = builder.Configuration.GetValue<string>("CacheServer:BindAddress") ?? "0.0.0.0";
 var mainPort    = builder.Configuration.GetValue<int>("CacheServer:MainPort",   5000);
 var statusPort  = builder.Configuration.GetValue<int>("CacheServer:StatusPort", 5001);
@@ -54,6 +88,13 @@ builder.WebHost.ConfigureKestrel((_, options) =>
 var startedAt = DateTimeOffset.UtcNow;
 
 var app = builder.Build();
+// wss モードでは nginx（同じホストのループバック）経由で届くため、X-Forwarded-For から
+// クライアントの IP を得る。既定では信頼するのはループバックからのヘッダーだけなので、
+// 直接つないだクライアントがヘッダーを偽っても無視される。
+app.UseForwardedHeaders(new ForwardedHeadersOptions
+{
+    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+});
 app.UseResponseCompression();
 app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(30) });
 app.UseWhen(ctx => mainPort == statusPort || ctx.Connection.LocalPort == mainPort, mainApp =>
@@ -62,6 +103,7 @@ app.UseWhen(ctx => mainPort == statusPort || ctx.Connection.LocalPort == mainPor
     mainApp.UseStaticFiles();
 });
 app.UseRouting();
+app.UseRateLimiter();
 app.UseOutputCache();
 
 // ステータスポートのみ許可するフィルター（同一ポートなら制限なし）
@@ -173,10 +215,10 @@ StatusOnly(app.MapGet("/api/comments/export",
     DateTimeOffset from, to;
     if (!string.IsNullOrWhiteSpace(fromText) || !string.IsNullOrWhiteSpace(toText))
     {
-        if (!DateTimeOffset.TryParse(fromText, null,
-                System.Globalization.DateTimeStyles.RoundtripKind, out from) ||
-            !DateTimeOffset.TryParse(toText, null,
-                System.Globalization.DateTimeStyles.RoundtripKind, out to))
+        if (!DateTimeOffset.TryParse(fromText, CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind, out from) ||
+            !DateTimeOffset.TryParse(toText, CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind, out to))
         {
             ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
             await ctx.Response.WriteAsJsonAsync(
@@ -234,7 +276,7 @@ StatusOnly(app.MapGet("/api/comments/export",
     catch (OperationCanceledException) { }
 }));
 
-// ステータス JSON API（ステータスポートのみ、2秒キャッシュ）
+// ステータス JSON API（メインポートでも公開。Webクライアントが使う。2秒キャッシュ）
 app.MapGet("/api/status", (ChannelManager mgr, ChannelCatalog channelCatalog) =>
 {
     var channels = channelCatalog.All.Select(info =>
@@ -325,10 +367,12 @@ app.MapPost("/api/admin/epg/import", async (
         return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
 
     var requestApiKey = ctx.Request.Headers["X-API-Key"].ToString();
-    if (!ApiKeysEqual(requestApiKey, configuredApiKey))
+    if (!PublicApiGuards.ApiKeysEqual(requestApiKey, configuredApiKey))
         return Results.Unauthorized();
 
-    var body = await ctx.Request.ReadFromJsonAsync<EpgImportRequest>(cancellationToken: ctx.RequestAborted);
+    var (jsonOk, body) = await PublicApiGuards.TryReadJsonAsync<EpgImportRequest>(ctx.Request, ctx.RequestAborted);
+    if (!jsonOk)
+        return Results.BadRequest(new { error = "本文は application/json の JSON で送ってください" });
     if (body is null || string.IsNullOrWhiteSpace(body.Channel))
         return Results.BadRequest(new { error = "channel は必須です" });
     if (body.Programs is null || body.Programs.Count == 0)
@@ -351,12 +395,12 @@ app.MapPost("/api/admin/epg/import", async (
             errors.Add($"programs[{i}].title は必須です");
             continue;
         }
-        if (!DateTimeOffset.TryParse(program.StartAt, out var startAt))
+        if (!DateTimeOffset.TryParse(program.StartAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out var startAt))
         {
             errors.Add($"programs[{i}].startAt の形式が不正です");
             continue;
         }
-        if (!DateTimeOffset.TryParse(program.EndAt, out var endAt))
+        if (!DateTimeOffset.TryParse(program.EndAt, CultureInfo.InvariantCulture, DateTimeStyles.None, out var endAt))
         {
             errors.Add($"programs[{i}].endAt の形式が不正です");
             continue;
@@ -426,14 +470,20 @@ app.MapGet("/api/channels", (ChannelManager mgr, ChannelCatalog channelCatalog) 
 // 勢いリスト WebSocket API（接続直後 snapshot、その後 stats を全チャンネルまとめて push）
 app.Map("/api/channels/ws", async (HttpContext ctx, ChannelManager mgr, IConfiguration config,
     ChannelsStreamBroadcaster streamBroadcaster, ProgramInfoService programInfoService,
-    ChannelCatalog channelCatalog, IHostApplicationLifetime lifetime) =>
+    ChannelCatalog channelCatalog, ConnectionLimiter connectionLimiter, IHostApplicationLifetime lifetime) =>
 {
     if (!ctx.WebSockets.IsWebSocketRequest)
     {
         ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
         return;
     }
+    if (!connectionLimiter.TryAcquire(PublicApiGuards.ClientKey(ctx), out var lease))
+    {
+        ctx.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        return;
+    }
 
+    using var _ = lease;
     using var ws = await ctx.WebSockets.AcceptWebSocketAsync();
     using var cts = CancellationTokenSource.CreateLinkedTokenSource(
         ctx.RequestAborted, lifetime.ApplicationStopping);
@@ -441,36 +491,36 @@ app.Map("/api/channels/ws", async (HttpContext ctx, ChannelManager mgr, IConfigu
         channelsStreamIntervalSec, cts.Token);
 });
 
+// ApplicationStopping のコールバックは同期で呼ばれ、ホストの停止タイムアウトも効かないため、
+// 応答しないクライアントがいても止まらないよう、ここでは待たない（各送信に時間制限がある）。
 app.Lifetime.ApplicationStopping.Register(() =>
-{
-    try
-    {
-        app.Services.GetRequiredService<ChannelsStreamBroadcaster>()
-            .CloseAllAsync(CancellationToken.None).GetAwaiter().GetResult();
-    }
-    catch { }
-});
+    _ = app.Services.GetRequiredService<ChannelsStreamBroadcaster>().CloseAllAsync());
 
 
 // ニコニコログイン（メール+パスワード → user_session または 2FA トークンを返す）
+// メールアドレスはログに出さない（ログはステータスページの SSE にも流れる）。
+// エラーはクライアントが表示できるよう、従来どおり 200 で { error } を返す。
 app.MapPost("/api/login", async (HttpContext ctx, ILogger<Program> logger) =>
 {
-    var body = await ctx.Request.ReadFromJsonAsync<NicovideoLoginRequest>();
+    var (jsonOk, body) = await PublicApiGuards.TryReadJsonAsync<NicovideoLoginRequest>(ctx.Request, ctx.RequestAborted);
+    if (!jsonOk)
+        return Results.Json(new { error = "リクエストの形式が不正です" });
     if (body is null || string.IsNullOrWhiteSpace(body.Email) || string.IsNullOrWhiteSpace(body.Password))
         return Results.Json(new { error = "メールアドレスとパスワードを入力してください" });
 
-    logger.LogInformation("ニコニコログイン試行: {Email}", body.Email);
     var r = await NicovideoAuth.LoginAsync(body.Email, body.Password, body.MfaTrustedDeviceToken, ctx.RequestAborted);
     if (r.Error != null) return Results.Json(new { error = r.Error });
-    if (r.MfaRequired) { logger.LogInformation("2FA required: {Email}", body.Email); return Results.Json(new { mfaRequired = true, mfaToken = r.MfaToken }); }
-    logger.LogInformation("ニコニコログイン成功: {Email}", body.Email);
+    if (r.MfaRequired) { logger.LogInformation("ニコニコログイン: 2段階認証が必要です"); return Results.Json(new { mfaRequired = true, mfaToken = r.MfaToken }); }
+    logger.LogInformation("ニコニコログインに成功しました");
     return Results.Json(new { userSession = r.UserSession, mfaTrustedDeviceToken = r.MfaTrustedDeviceToken });
-});
+}).RequireRateLimiting(LoginRateLimitPolicy);
 
 // 2FA ワンタイムパスワード送信
 app.MapPost("/api/login/mfa", async (HttpContext ctx, ILogger<Program> logger) =>
 {
-    var body = await ctx.Request.ReadFromJsonAsync<NicovideoMfaRequest>();
+    var (jsonOk, body) = await PublicApiGuards.TryReadJsonAsync<NicovideoMfaRequest>(ctx.Request, ctx.RequestAborted);
+    if (!jsonOk)
+        return Results.Json(new { error = "リクエストの形式が不正です" });
     if (body is null || string.IsNullOrWhiteSpace(body.MfaToken) || string.IsNullOrWhiteSpace(body.Otp))
         return Results.Json(new { error = "トークンと OTP が必要です" });
 
@@ -478,17 +528,9 @@ app.MapPost("/api/login/mfa", async (HttpContext ctx, ILogger<Program> logger) =
     if (r.Error != null) return Results.Json(new { error = r.Error });
     logger.LogInformation("2FA 認証成功");
     return Results.Json(new { userSession = r.UserSession, mfaTrustedDeviceToken = r.MfaTrustedDeviceToken });
-});
+}).RequireRateLimiting(LoginRateLimitPolicy);
 
 app.Run();
-
-static bool ApiKeysEqual(string left, string right)
-{
-    var leftBytes = Encoding.UTF8.GetBytes(left);
-    var rightBytes = Encoding.UTF8.GetBytes(right);
-    return leftBytes.Length == rightBytes.Length &&
-        CryptographicOperations.FixedTimeEquals(leftBytes, rightBytes);
-}
 
 static DateOnly ToBroadcastDate(DateTimeOffset utc, TimeZoneInfo timeZone)
 {
@@ -533,8 +575,10 @@ static async Task HandleChannelsStreamAsync(
         try { await receiveTask; } catch { }
         if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
         {
-            try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None); }
-            catch { }
+            // 相手の応答は待たない（応答しないクライアントでハンドラが止まらないように）
+            using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            try { await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", closeCts.Token); }
+            catch { ws.Abort(); }
         }
     }
 }

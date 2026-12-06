@@ -387,7 +387,10 @@ NicoJK の以下の URL をキャッシュサーバーのアドレスに変更�
 ■勢いリスト WebSocket API
 WS /api/channels/ws に接続すると、接続直後に全チャンネルの snapshot を返し、その後
 CacheServer:ChannelsStreamIntervalSeconds 間隔（省略時 2 秒）で全チャンネルの勢い情報を
-stats としてまとめてプッシュします。番組タイトルは TVer EPG から取得したキャッシュを
+stats としてまとめてプッシュします。同時接続数は全体で
+CacheServer:ChannelsStreamMaxConnections（省略時 2000）、クライアント IP ごとに
+CacheServer:ChannelsStreamMaxConnectionsPerClient（省略時 20）までで、超えた接続は 503 で断ります
+（0 以下で無制限）。番組タイトルは TVer EPG から取得したキャッシュを
 program フィールドとして返し、NHK BSプレミアム4K（jk103）と NHK BS8K（jk104）は
 NhkProgramApi:API_Key 設定時に NHK 番組APIから取得します。AT-X（jk333）は AT-X公式番組表、
 放送大学ラジオ（jk531）は放送大学公式 番組情報取得APIから取得します。現在番組が変わったときは
