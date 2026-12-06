@@ -83,7 +83,16 @@ public sealed partial class NichanBoardService
                 var finalUri = response.RequestMessage?.RequestUri;
                 if (finalUri != null)
                 {
-                    var finalBoard = NichanThreadAddress.NormalizeBoard(finalUri);
+                    Uri finalBoard;
+                    try
+                    {
+                        finalBoard = NichanThreadAddress.NormalizeBoard(finalUri);
+                    }
+                    catch (FormatException)
+                    {
+                        // メンテナンスページなど、板ではないところへ飛ばされた
+                        throw new NichanException($"subject.txt のリダイレクト先が板ではありません: {finalUri}");
+                    }
                     if (finalBoard != actual)
                     {
                         _moved[board.AbsoluteUri] = finalBoard;
