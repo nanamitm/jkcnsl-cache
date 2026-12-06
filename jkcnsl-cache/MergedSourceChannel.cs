@@ -20,7 +20,9 @@ public sealed class MergedSourceChannel : UpstreamChannelBase
     private readonly string _threadId;
     private readonly string _refugeKey;
     private readonly string _nichanKey;
+    // 元ソースを取得して参照を 1 つ持つ。参照は _releaseRef で返す（返すまで元ソースは止められない）
     private readonly Func<string, UpstreamChannelBase> _acquire;
+    private readonly Action<string, UpstreamChannelBase, bool> _releaseRef;
     private readonly Action<string> _release;
     private readonly TimeSpan _historyDuration;
     private readonly int _historyLimit;
@@ -46,7 +48,8 @@ public sealed class MergedSourceChannel : UpstreamChannelBase
     public override string GetDownstreamThreadId(string requestedChannel) => _threadId;
 
     public MergedSourceChannel(string channel, string threadId, string refugeKey, string nichanKey,
-        Func<string, UpstreamChannelBase> acquire, Action<string> release,
+        Func<string, UpstreamChannelBase> acquire, Action<string, UpstreamChannelBase, bool> releaseRef,
+        Action<string> release,
         TimeSpan historyDuration, int historyLimit,
         IConfiguration config, ILogger logger, MetricsService? metrics)
         : base(channel, logger, metrics, config)
@@ -55,6 +58,7 @@ public sealed class MergedSourceChannel : UpstreamChannelBase
         _refugeKey = refugeKey;
         _nichanKey = nichanKey;
         _acquire = acquire;
+        _releaseRef = releaseRef;
         _release = release;
         _historyDuration = historyDuration;
         _historyLimit = historyLimit;
@@ -63,10 +67,18 @@ public sealed class MergedSourceChannel : UpstreamChannelBase
     // 投稿は避難所へ（5ch は書き込めない）。避難所がローカル待避中なら、避難所側がローカルコメントとして処理する。
     // クライアントの vpos はこのチャンネルの vposBaseTime 基準なので、避難所の基準に直してから渡す
     // （届いたコメントは ConvertVpos で戻すので、投稿した vpos のまま流れる）
-    public override Task<ReadOnlyMemory<byte>> PostCommentAsync(ReadOnlyMemory<byte> json, CancellationToken ct)
+    public override async Task<ReadOnlyMemory<byte>> PostCommentAsync(ReadOnlyMemory<byte> json, CancellationToken ct)
     {
         var refuge = _acquire(_refugeKey);
-        return refuge.PostCommentAsync(ConvertPostVpos(json, refuge.VposBaseTime), ct);
+        try
+        {
+            return await refuge.PostCommentAsync(ConvertPostVpos(json, refuge.VposBaseTime), ct);
+        }
+        finally
+        {
+            // 止めるかどうかは購読の解除時・セッション終了時に任せる
+            _releaseRef(_refugeKey, refuge, false);
+        }
     }
 
     private ReadOnlyMemory<byte> ConvertPostVpos(ReadOnlyMemory<byte> json, DateTimeOffset? refugeBase)
@@ -186,11 +198,9 @@ public sealed class MergedSourceChannel : UpstreamChannelBase
         finally
         {
             lock (_lock) _status = "idle";
+            // 購読を解除して参照を返す。統合ソースのためだけに動かしていたチャンネルは、受信者がいなければ止まる
             refuge.Dispose();
             nichan.Dispose();
-            // 統合ソースのためだけに動かしていたチャンネルは、受信者がいなければ止める
-            _release(_refugeKey);
-            _release(_nichanKey);
         }
     }
 
@@ -371,7 +381,9 @@ public sealed class MergedSourceChannel : UpstreamChannelBase
             _history.Dequeue();
     }
 
-    // 1 つの元ソースへの購読。元チャンネルが作り直されていたら購読し直す
+    // 1 つの元ソースへの購読。購読している間は元チャンネルの参照を 1 つ持つ
+    // （購読の登録前に、ほかのセッションの終了で元チャンネルが止められないようにする）。
+    // 元チャンネルが作り直されていたら購読し直す
     private sealed class SourceLink(MergedSourceChannel owner, string source, string key, bool countViewers) : IDisposable
     {
         private UpstreamChannelBase? _channel;
@@ -386,19 +398,30 @@ public sealed class MergedSourceChannel : UpstreamChannelBase
                 owner._logger.LogWarning(ex, "[{Channel}] 統合元 {Key} を開始できませんでした", owner._channel, key);
                 return;
             }
-            if (ReferenceEquals(current, _channel) && _subscription != null) return;
-            _subscription?.Dispose();
+            if (ReferenceEquals(current, _channel) && _subscription != null)
+            {
+                // すでに参照を持っているので、今回取った分は返す
+                owner._releaseRef(key, current, false);
+                return;
+            }
+            Detach();
             _channel = current;
             _subscription = current.Subscribe(
                 message => owner._queue.Writer.TryWrite((source, current, message.ToArray())),
                 () => countViewers ? owner.ClientCount : 0);
         }
 
-        public void Dispose()
+        private void Detach()
         {
             _subscription?.Dispose();
             _subscription = null;
-            _channel = null;
+            if (_channel is { } previous)
+            {
+                _channel = null;
+                owner._releaseRef(key, previous, true);
+            }
         }
+
+        public void Dispose() => Detach();
     }
 }

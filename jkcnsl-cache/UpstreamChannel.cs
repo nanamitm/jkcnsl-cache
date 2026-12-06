@@ -74,8 +74,18 @@ public sealed class UpstreamChannel : UpstreamChannelBase
 
     public override async Task AddClientAndWaitAsync(WebSocket ws, CancellationToken ct)
     {
-        foreach (var message in GetControlMessagesSnapshot())
-            await ws.SendAsync(message, WebSocketMessageType.Text, true, ct);
+        using (var sendCts = CreateInitialSendTimeout(ct))
+        {
+            try
+            {
+                foreach (var message in GetControlMessagesSnapshot())
+                    await ws.SendAsync(message, WebSocketMessageType.Text, true, sendCts.Token);
+            }
+            catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or InvalidOperationException)
+            {
+                return;
+            }
+        }
 
         await base.AddClientAndWaitAsync(ws, ct);
     }

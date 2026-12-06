@@ -83,7 +83,7 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
             var chatJson = CreateChatJson(no, vpos, now, userId, mail, text);
             AddHistory(chatJson);
             RecordComment(no);
-            _ = BroadcastLocalAsync(chatJson, CancellationToken.None);
+            BroadcastLocal(chatJson);
             return Task.FromResult<ReadOnlyMemory<byte>>(Encoding.UTF8.GetBytes(
                 "{\"type\":\"postCommentResult\",\"data\":{\"status\":\"ok\",\"no\":" + no + "}}"));
         }
@@ -123,17 +123,19 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
         var sendTask = SendLoopAsync(client, ct);
         var receiveTask = ReceiveUntilCloseAsync(ws, ct);
 
-        try { await Task.WhenAny(sendTask, receiveTask); }
+        try
+        {
+            var finished = await Task.WhenAny(sendTask, receiveTask);
+            _logger.LogDebug("[{Channel}] localstream セッション終了: client={ClientId} by={By} state={State}",
+                _channel, client.Id, finished == sendTask ? "send" : "receive", ws.State);
+        }
         finally
         {
             _localClients.TryRemove(client.Id, out _);
             lease?.Dispose();
             client.Complete();
-            if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
-            {
-                try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None); }
-                catch { }
-            }
+            // close の応答を待たない（応答しないクライアントでこのセッションが終わらなくなるのを防ぐ）
+            await CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
         }
     }
 
@@ -172,7 +174,9 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
         }
     }
 
-    private async Task BroadcastLocalAsync(byte[] message, CancellationToken ct)
+    // キューに積むだけで送信は待たない。切断も裏で行うので、応答しないクライアントが
+    // いても後ろのクライアントへの配信は止まらない
+    private void BroadcastLocal(byte[] message)
     {
         foreach (var client in _localClients.Values)
         {
@@ -181,17 +185,13 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
 
             var shouldDisconnect = client.Enqueue(message);
             _metrics.RecordDelivered();
-            if (shouldDisconnect)
+            if (shouldDisconnect && client.TryBeginClose())
             {
                 _metrics.RecordQueueDisconnect();
                 _logger.LogWarning("[{Channel}] localstream 送信キュー超過が連続したため切断します: client={ClientId}",
                     _channel, client.Id);
-                try
-                {
-                    await client.WebSocket.CloseAsync(WebSocketCloseStatus.PolicyViolation,
-                        "send queue overflow", CancellationToken.None);
-                }
-                catch { }
+                client.Complete();
+                CloseInBackground(client.WebSocket, WebSocketCloseStatus.PolicyViolation, "send queue overflow");
             }
         }
     }
@@ -204,23 +204,45 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
             if (message == null) break;
             try
             {
+                // 受け取らないクライアントへの送信で永久に待たない（タイムアウトで WebSocket は Abort される）
+                using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                sendCts.CancelAfter(BroadcastSendTimeout);
                 await client.WebSocket.SendAsync(NormalizeThread(message.Value, client.ThreadId),
-                    WebSocketMessageType.Text, true, ct);
+                    WebSocketMessageType.Text, true, sendCts.Token);
                 client.MarkSent();
             }
-            catch { break; }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "[{Channel}] localstream 送信に失敗したため切断します: client={ClientId}",
+                    _channel, client.Id);
+                break;
+            }
         }
     }
 
-    private static async Task ReceiveUntilCloseAsync(WebSocket ws, CancellationToken ct)
+    // ほかのコメントチャンネルと同じく、何も送ってこない接続はアイドルタイムアウトで切る
+    // （応答しない接続が MaxClients / MaxTotalClients の枠を占有し続けないようにする）
+    private async Task ReceiveUntilCloseAsync(WebSocket ws, CancellationToken ct)
     {
         var buffer = new byte[256];
+        var idleTimeout = CommentIdleTimeout;
         try
         {
             while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
             {
-                var result = await ws.ReceiveAsync(buffer, ct);
-                if (result.MessageType == WebSocketMessageType.Close) break;
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(idleTimeout);
+                try
+                {
+                    var result = await ws.ReceiveAsync(buffer, timeoutCts.Token);
+                    if (result.MessageType == WebSocketMessageType.Close) break;
+                }
+                catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    _logger.LogDebug("[{Channel}] localstream セッションがアイドルタイムアウトしました: timeoutSeconds={T}",
+                        _channel, (int)idleTimeout.TotalSeconds);
+                    break;
+                }
             }
         }
         catch { }
@@ -405,15 +427,25 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
             }
         }
 
+        // null を返すのは Complete 後だけ。キューあふれで Clear した分の _signal のカウントが残るため、
+        // 空のキューで起こされることがある（それを終了と取り違えると、1 回のあふれで切断してしまう）
         public async Task<ArraySegment<byte>?> DequeueAsync(CancellationToken ct)
         {
-            await _signal.WaitAsync(ct);
-            lock (_queue)
+            while (true)
             {
-                if (_queue.Count == 0) return null;
-                return new ArraySegment<byte>(_queue.Dequeue());
+                await _signal.WaitAsync(ct);
+                lock (_queue)
+                {
+                    if (_queue.Count > 0) return new ArraySegment<byte>(_queue.Dequeue());
+                    if (_completed) return null;
+                }
             }
         }
+
+        private int _closing;
+
+        // 切断処理を 1 回だけ始める
+        public bool TryBeginClose() => Interlocked.Exchange(ref _closing, 1) == 0;
 
         public void MarkSent()
         {

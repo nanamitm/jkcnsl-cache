@@ -245,11 +245,14 @@ public abstract class UpstreamChannelBase
         var initialMessages = GetInitialMessages();
         if (initialMessages.Count > 0)
         {
-            await sendLock.WaitAsync(ct);
+            using var sendCts = CreateInitialSendTimeout(ct);
+            var locked = false;
             try
             {
+                await sendLock.WaitAsync(sendCts.Token);
+                locked = true;
                 foreach (var message in initialMessages)
-                    await ws.SendAsync(message, WebSocketMessageType.Text, true, ct);
+                    await ws.SendAsync(message, WebSocketMessageType.Text, true, sendCts.Token);
             }
             catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or InvalidOperationException)
             {
@@ -259,7 +262,7 @@ public abstract class UpstreamChannelBase
             }
             finally
             {
-                sendLock.Release();
+                if (locked) sendLock.Release();
             }
         }
 
@@ -298,10 +301,62 @@ public abstract class UpstreamChannelBase
 
     public async Task StopAsync()
     {
-        lock (this) { _running = false; }
-        await _cts.CancelAsync();
-        await _runTask;
+        // 止める対象のループをロック内で確定させる。ロック外で _cts / _runTask を読み直すと、
+        // 間に EnsureRunning が割り込んだとき新しいループの方を止め、古いループが残ってしまう
+        CancellationTokenSource cts;
+        Task runTask;
+        lock (this)
+        {
+            _running = false;
+            cts = _cts;
+            runTask = _runTask;
+        }
+        await cts.CancelAsync();
+        await runTask;
     }
+
+    // ChannelManager が「このチャンネルを使っている最中」であることを示す参照数。
+    // コメントセッションの登録前や統合ソースの購読中など、ClientCount に現れない利用者がいる間は
+    // 受信者なしと判断して止めないようにする（参照の増減は ChannelManager のロック内で行う）
+    private int _sessionRefs;
+    internal int SessionRefs => Volatile.Read(ref _sessionRefs);
+    internal void AddSessionRef() => Interlocked.Increment(ref _sessionRefs);
+    internal void ReleaseSessionRef() => Interlocked.Decrement(ref _sessionRefs);
+
+    protected TimeSpan BroadcastSendTimeout => _broadcastSendTimeout;
+
+    // 接続直後の初期メッセージ（履歴・制御メッセージ）の送信に使うタイムアウト付きトークン。
+    // 受け取らないクライアントに送信ロックを握られ続けないようにする
+    protected CancellationTokenSource CreateInitialSendTimeout(CancellationToken ct)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(_broadcastSendTimeout > InitialSendTimeoutMin ? _broadcastSendTimeout : InitialSendTimeoutMin);
+        return cts;
+    }
+
+    private static readonly TimeSpan InitialSendTimeoutMin = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
+
+    // 配信経路から相手を切断する。close フレームの送信は短時間で打ち切り、だめなら Abort する。
+    // close ハンドシェイクの応答を待たないので、応答しないクライアントがいても配信ループは止まらない
+    protected static async Task CloseQuietlyAsync(WebSocket ws, WebSocketCloseStatus status, string description)
+    {
+        try
+        {
+            if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                using var cts = new CancellationTokenSource(CloseTimeout);
+                await ws.CloseOutputAsync(status, description, cts.Token);
+            }
+        }
+        catch
+        {
+            try { ws.Abort(); } catch { }
+        }
+    }
+
+    protected static void CloseInBackground(WebSocket ws, WebSocketCloseStatus status, string description) =>
+        _ = Task.Run(() => CloseQuietlyAsync(ws, status, description));
 
     // forceAt: 勢い（直近 1 分のコメント数）に数える時刻。省略時は現在時刻。
     // 過去のコメントをまとめて流すとき（5ch のさかのぼり配信）に、本来流れるはずだった時刻を渡すと、
@@ -354,16 +409,10 @@ public abstract class UpstreamChannelBase
                 }
                 catch
                 {
-                    if (_clients.TryRemove(kv.Key, out var ws) &&
-                        ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                    {
-                        try
-                        {
-                            await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation,
-                                "broadcast send timeout", CancellationToken.None);
-                        }
-                        catch { }
-                    }
+                    // ここで close を await すると、送信ロックを握ったまま固まったクライアントや
+                    // close に応答しないクライアントのせいで Task.WhenAll が戻らず、上流の受信ループごと止まる
+                    if (_clients.TryRemove(kv.Key, out var ws))
+                        CloseInBackground(ws, WebSocketCloseStatus.PolicyViolation, "broadcast send timeout");
                 }
             });
         await Task.WhenAll(tasks);
@@ -455,7 +504,13 @@ public abstract class UpstreamChannelBase
         }
         finally
         {
-            lock (this) { _running = false; }
+            // 自分が今のループのときだけ戻す。StopAsync 後に EnsureRunning で新しいループが始まっていたら、
+            // 古いループの終了で新しいループの _running を消さない
+            lock (this)
+            {
+                if (_cts.Token == ct)
+                    _running = false;
+            }
         }
     }
 
