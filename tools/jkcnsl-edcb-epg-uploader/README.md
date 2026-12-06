@@ -43,6 +43,16 @@ EDCB の番組表を読み取り、`jkcnsl-cache` の `POST /api/admin/epg/impor
 - `jkcnsl-edcb-epg-uploader.exe --channel jk171`
   指定した 1 チャンネルだけ送信します。個別確認したいときに使います。
 
+知らない引数（`--dryrun` のような打ち間違いを含む）を渡すと、送信せずに使い方を表示して終了します（終了コード 2）。
+
+## 送信の動き
+
+- EDCB の番組の時刻は、PC のタイムゾーンによらず日本時間として送ります
+- 番組が 0 件のチャンネルは送信しません（ログに `0件（送信しません）` と出ます）
+- EDCB に接続できないときは、残りのチャンネルを送らずにその回を打ち切ります
+- 設定画面で送信間隔を変えると、前回の送信からの経過で次回の時刻を計算し直します
+- `ImportApi.BaseUrl` は http(s) の URL にしてください。末尾の `/` は自動で補います
+
 ## 自動起動
 
 `--install-autostart` で Windows のスタートアップに登録できます。削除は `--uninstall-autostart` です。
@@ -50,7 +60,7 @@ EDCB の番組表を読み取り、`jkcnsl-cache` の `POST /api/admin/epg/impor
 ## ログ
 
 - アプリ内の `ログ` 画面で直近ログを確認できます
-- `logs/yyyyMMdd.log` にも出力されます
+- `logs/yyyyMMdd.log` にも出力されます（30 日より古いファイルは自動で削除します）
 
 ## 単一 exe の作成
 
