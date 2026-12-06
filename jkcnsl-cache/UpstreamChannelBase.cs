@@ -295,8 +295,7 @@ public abstract class UpstreamChannelBase
         _clients.TryRemove(id, out _);
         _clientSendLocks.TryRemove(id, out _);
 
-        if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
-            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+        await CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
     }
 
     public async Task StopAsync()
@@ -339,7 +338,7 @@ public abstract class UpstreamChannelBase
 
     // 配信経路から相手を切断する。close フレームの送信は短時間で打ち切り、だめなら Abort する。
     // close ハンドシェイクの応答を待たないので、応答しないクライアントがいても配信ループは止まらない
-    protected static async Task CloseQuietlyAsync(WebSocket ws, WebSocketCloseStatus status, string description)
+    protected internal static async Task CloseQuietlyAsync(WebSocket ws, WebSocketCloseStatus status, string description)
     {
         try
         {
@@ -412,7 +411,10 @@ public abstract class UpstreamChannelBase
                     // ここで close を await すると、送信ロックを握ったまま固まったクライアントや
                     // close に応答しないクライアントのせいで Task.WhenAll が戻らず、上流の受信ループごと止まる
                     if (_clients.TryRemove(kv.Key, out var ws))
+                    {
+                        _clientSendLocks.TryRemove(kv.Key, out _);
                         CloseInBackground(ws, WebSocketCloseStatus.PolicyViolation, "broadcast send timeout");
+                    }
                 }
             });
         await Task.WhenAll(tasks);

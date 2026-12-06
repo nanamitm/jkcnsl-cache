@@ -204,7 +204,7 @@ public class ChannelManager
                 var r = await ReceiveWatchAsync(ws, buf, watchIdleTimeout, ct);
                 if (r.MessageType == WebSocketMessageType.Close)
                 {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+                    await UpstreamChannelBase.CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
                     return;
                 }
                 try
@@ -258,6 +258,13 @@ public class ChannelManager
                     {
                         msgStream.SetLength(0);
                         continue;
+                    }
+                    const int maxWatchMessageBytes = 65536;
+                    if (msgStream.Length + result.Count > maxWatchMessageBytes)
+                    {
+                        _logger.LogWarning("[{Ch}] watch メッセージサイズ上限超過のため切断します", channel);
+                        await UpstreamChannelBase.CloseQuietlyAsync(ws, WebSocketCloseStatus.MessageTooBig, "message too big");
+                        break;
                     }
                     msgStream.Write(buf, 0, result.Count);
                     if (!result.EndOfMessage) continue;
@@ -356,11 +363,7 @@ public class ChannelManager
             catch (WebSocketException) { }
             catch (InvalidOperationException) { }
 
-            if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
-            {
-                try { await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None); }
-                catch { }
-            }
+            await UpstreamChannelBase.CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
         }
         finally
         {
@@ -768,6 +771,8 @@ public class ChannelManager
             // seat を待つ（新APIは room ではなく seat でセッション確立を示す）
             while (!seatReceived)
             {
+                if (bufCount >= buf.Length)
+                    return "{\"type\":\"error\",\"data\":{\"code\":\"COMMENT_POST_NOT_ALLOWED\"}}"u8.ToArray();
                 var r = await watchWs.ReceiveAsync(
                     new ArraySegment<byte>(buf, bufCount, buf.Length - bufCount), timeoutCts.Token);
                 if (r.MessageType == WebSocketMessageType.Close)
@@ -799,6 +804,8 @@ public class ChannelManager
             bufCount = 0;
             while (true)
             {
+                if (bufCount >= buf.Length)
+                    return "{\"type\":\"error\",\"data\":{\"code\":\"COMMENT_POST_NOT_ALLOWED\"}}"u8.ToArray();
                 var r = await watchWs.ReceiveAsync(
                     new ArraySegment<byte>(buf, bufCount, buf.Length - bufCount), timeoutCts.Token);
                 if (r.MessageType == WebSocketMessageType.Close)

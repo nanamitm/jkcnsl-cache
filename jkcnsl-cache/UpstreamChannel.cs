@@ -175,6 +175,11 @@ public sealed class UpstreamChannel : UpstreamChannelBase
                     await HandleWatchMessageAsync(watchWs, commentWs, watchBuf, watchCount, state, ct);
                     watchCount = 0;
                 }
+                else if (watchCount >= watchBuf.Length)
+                {
+                    _logger.LogWarning("[{Channel}] watch 受信バッファ上限超過のため再接続します", _channel);
+                    break;
+                }
                 continue;
             }
 
@@ -192,6 +197,11 @@ public sealed class UpstreamChannel : UpstreamChannelBase
                     TryRecordChatComment(msg);
                     await BroadcastAsync(msg);
                     commentCount = 0;
+                }
+                else if (commentCount >= commentBuf.Length)
+                {
+                    _logger.LogWarning("[{Channel}] comment 受信バッファ上限超過のため再接続します", _channel);
+                    break;
                 }
             }
         }

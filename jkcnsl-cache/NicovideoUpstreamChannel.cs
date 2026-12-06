@@ -363,6 +363,11 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
                         await HandleWatchMessageAsync(watchWs, watchBuf, watchCount, state, ct);
                         watchCount = 0;
                     }
+                    else if (watchCount >= watchBuf.Length)
+                    {
+                        _logger.LogWarning("[{Channel}] watch 受信バッファ上限超過のため再接続します", _channel);
+                        break;
+                    }
                     continue;
                 }
 
@@ -497,7 +502,7 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
             // entry ストリーム 400 = 配信未開始/終了/枠切替直後など。
             // 公式チャンネルの午前4時リセットでも起こるため、30分固定待機ではなく外側の通常バックオフに任せる。
             _logger.LogWarning("[{Channel}] entry ストリームが一時的に利用できません。通常バックオフで再接続します", _channel);
-            await watchWs.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+            await CloseQuietlyAsync(watchWs, WebSocketCloseStatus.NormalClosure, "");
             throw;
         }
         finally
@@ -659,7 +664,7 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
             case "reconnect":
                 _logger.LogWarning("[{Channel}] watch サーバーから{Type}を受信したため切断します: attempt={Attempt} activeLvId={LvId}",
                     _channel, messageType, CurrentConnectionAttemptId, state.ActiveLvId);
-                await watchWs.CloseAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None);
+                await CloseQuietlyAsync(watchWs, WebSocketCloseStatus.NormalClosure, "");
                 break;
         }
     }
