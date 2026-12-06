@@ -6,12 +6,17 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
 
+    <!-- ログインセッション（QSettings の userSession など）をクラウドバックアップや
+         端末移行で外に出さないよう、バックアップを無効にする。Android 12 以降は allowBackup だけでは
+         端末間の移行（D2D）が止まらないので、dataExtractionRules でも全部を除外する -->
     <application
         android:name="org.qtproject.qt.android.bindings.QtApplication"
         android:label="jkcnsl"
         android:icon="@mipmap/ic_launcher"
         android:hardwareAccelerated="true"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules">
 
         <activity
             android:name="org.qtproject.qt.android.bindings.QtActivity"

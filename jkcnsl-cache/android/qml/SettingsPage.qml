@@ -206,6 +206,7 @@ Page {
                         anchors { fill: parent; leftMargin: 16; rightMargin: 8 }
                         Label {
                             text: modelData
+                            textFormat: Text.PlainText
                             font.pixelSize: 13
                             color: clr.text
                             Layout.fillWidth: true
@@ -243,11 +244,17 @@ Page {
                     id: authCol
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 16 }
                     spacing: 10
+                    // ログイン状態は userSession で判断する（2 段階認証なしのログインでは
+                    // デバイストークンが無いので、トークンでは判断できない）
                     Label {
-                        text: settings.mfaTrustedDeviceToken.length > 0
-                              ? "デバイストークン保存済み (自動ログイン有効)"
-                              : "未認証 — 公式・非公式ソースには認証が必要です"
-                        color: settings.mfaTrustedDeviceToken.length > 0 ? "#4caf50" : clr.sub
+                        text: settings.userSession.length > 0
+                              ? (settings.mfaTrustedDeviceToken.length > 0
+                                 ? "ログイン中 (デバイストークン保存済み)"
+                                 : "ログイン中")
+                              : (settings.mfaTrustedDeviceToken.length > 0
+                                 ? "未ログイン (デバイストークン保存済み — 次回は2段階認証を省略)"
+                                 : "未認証 — 公式・非公式ソースには認証が必要です")
+                        color: settings.userSession.length > 0 ? "#4caf50" : clr.sub
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
@@ -262,6 +269,14 @@ Page {
                             onClicked: openLoginPage()
                         }
                         Button {
+                            visible: settings.userSession.length > 0
+                            text: "ログアウト"
+                            flat: true
+                            font.pixelSize: 13
+                            Material.foreground: "#f44336"
+                            onClicked: settings.userSession = ""
+                        }
+                        Button {
                             visible: settings.mfaTrustedDeviceToken.length > 0
                             contentItem: UiIcon {
                                 name: "trash"
@@ -273,7 +288,7 @@ Page {
                             flat: true
                             Material.foreground: "#f44336"
                             ToolTip.visible: pressed
-                            ToolTip.text: "トークン削除"
+                            ToolTip.text: "トークン削除 (ログアウトも行います)"
                             onClicked: {
                                 settings.mfaTrustedDeviceToken = ""
                                 settings.userSession = ""

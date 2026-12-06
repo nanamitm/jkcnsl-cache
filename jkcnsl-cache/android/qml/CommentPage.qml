@@ -35,11 +35,19 @@ Page {
     readonly property bool postInputVisible:
         watchWs.connected && selectedSourceCommentable && (!selectedSourceRequiresAuth || loggedIn)
 
-    // 新着コメントをオーバーレイに流す
+    // 画面を離れたら（ヘッダーの戻る・端末の戻るボタンのどちらでも）コメントと視聴の接続を切る
+    StackView.onRemoved: {
+        commentWs.disconnectNow()
+        watchWs.disconnectNow()
+    }
+
+    // 新着コメントをオーバーレイに流す。アプリが裏にある間は描画が進まず流れたコメントが
+    // 片付かないので、表に出ているときだけ流す（一覧のほうはモデルに溜まり続ける）
     Connections {
         target: commentWs
         function onChatReceived(chat) {
-            if (root.overlayMode && !ngFilter.isBlocked(chat.userId)) {
+            if (root.overlayMode && Qt.application.state === Qt.ApplicationActive
+                    && !ngFilter.isBlocked(chat.userId)) {
                 const fs  = Colors.mailFontSize(chat.mail, 14 * (settings.fontScale || 1))
                 const col = Colors.mailColor(chat.mail)
                 const pos = Colors.mailPosition(chat.mail)
@@ -76,15 +84,13 @@ Page {
                     color: root.clr.text
                     strokeWidth: 2.4
                 }
-                onClicked: {
-                    commentWs.disconnectNow()
-                    watchWs.disconnectNow()
-                    root.StackView.view.pop()
-                }
+                // 切断は StackView.onRemoved でまとめて行う（端末の戻るボタンで戻った場合も同じ）
+                onClicked: root.StackView.view.pop()
             }
 
             Label {
                 text: root.channelName
+                textFormat: Text.PlainText
                 font.pixelSize: 17
                 font.weight: Font.Medium
                 color: root.clr.text
@@ -333,6 +339,7 @@ Page {
                 Label {
                     Layout.fillWidth: true
                     text: threadBar.first ? threadBar.threadLabel(threadBar.first) : ""
+                    textFormat: Text.PlainText
                     elide: Text.ElideRight
                     font.pixelSize: 12
                     color: root.clr.text
@@ -448,6 +455,7 @@ Page {
                     id: commentLabel
                     anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
                     text:           model.content
+                    textFormat: Text.PlainText
                     color:          Colors.mailColor(model.mail)
                     font.pixelSize: Colors.mailFontSize(model.mail, 13 * (settings.fontScale || 1))
                     wrapMode:       Text.WordWrap
@@ -493,7 +501,7 @@ Page {
                 feedbackTimer.restart()
             }
 
-            Label { id: feedbackLabel; anchors.centerIn: parent; color: "#fff"; font.pixelSize: 12 }
+            Label { id: feedbackLabel; anchors.centerIn: parent; color: "#fff"; font.pixelSize: 12; textFormat: Text.PlainText }
             Timer { id: feedbackTimer; interval: 2500; onTriggered: postFeedback.visible = false }
         }
     }

@@ -58,11 +58,13 @@ void LoginService::submitMfa(const QString &baseUrl,
 }
 
 void LoginService::handleLoginReply(QNetworkReply *reply) {
+    const auto obj = QJsonDocument::fromJson(reply->readAll()).object();
     if (reply->error() != QNetworkReply::NoError) {
-        setError(reply->errorString());
+        // 回数制限（429）などはサーバーが本文の error に日本語の説明を入れて返すので、それを優先する
+        const QString serverError = obj[QStringLiteral("error")].toString();
+        setError(serverError.isEmpty() ? reply->errorString() : serverError);
         return;
     }
-    const auto obj = QJsonDocument::fromJson(reply->readAll()).object();
 
     if (obj.contains(QStringLiteral("error"))) {
         setError(obj[QStringLiteral("error")].toString());

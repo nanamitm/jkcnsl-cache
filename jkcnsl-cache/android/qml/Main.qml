@@ -18,6 +18,15 @@ ApplicationWindow {
     Material.accent:     Material.Blue
     Material.background: clr.bg
 
+    // Android の戻るボタン（ジェスチャー）は、受けないとウィンドウを閉じてアプリが終わる。
+    // コメント画面やログイン画面の上では、閉じずに 1 つ前の画面へ戻す
+    onClosing: (close) => {
+        if (Qt.platform.os === "android" && rootStack.depth > 1) {
+            close.accepted = false
+            rootStack.pop()
+        }
+    }
+
     // ─── エラーSnackbar ───────────────────────────────────────────────
     function showError(msg) {
         snackLabel.text = msg
@@ -50,6 +59,7 @@ ApplicationWindow {
 
         Label {
             id: snackLabel
+            textFormat: Text.PlainText
             anchors.centerIn: parent
             color: "#ffffff"
             font.pixelSize: 13

@@ -1036,6 +1036,9 @@ function handleChannelsStreamMessage(message: ChannelsStreamMessage) {
     }))
     applyChannelStats(message.channels)
     applyChannelPrograms(message.channels)
+    // チャンネルの顔ぶれが分かるのはスナップショット（と /api/status）なので、絞り込みの選択肢もここで作り直す
+    renderScheduleChannelOptions()
+    renderSidebarChannelOptions()
   } else if (message.type === 'stats') {
     applyChannelStats(message.channels)
   } else if (message.type === 'programs') {
@@ -1048,7 +1051,9 @@ function handleChannelsStreamMessage(message: ChannelsStreamMessage) {
   updateStageInfo()
 }
 
-function applyChannelStats(stats: Array<{ video: string; force: number; viewers: number; comments: number; lastResNo: number }>) {
+function applyChannelStats(stats: Array<{ video: string; force: number; viewers: number; comments: number; lastResNo: number; sources?: ChannelSource[] }>) {
+  // stats にはソースの状態（待避中・待機中など）も入っているので、それで置き換える
+  const sourcesByVideo = new Map<string, ChannelSource[]>()
   for (const stat of stats) {
     streamStats.set(stat.video, {
       force: stat.force,
@@ -1056,8 +1061,13 @@ function applyChannelStats(stats: Array<{ video: string; force: number; viewers:
       comments: stat.comments,
       lastResNo: stat.lastResNo,
     })
+    if (Array.isArray(stat.sources))
+      sourcesByVideo.set(stat.video, stat.sources)
   }
-  channels = channels.map(ch => applyStreamStateToChannel(ch))
+  channels = channels.map(ch => {
+    const sources = sourcesByVideo.get(ch.video)
+    return applyStreamStateToChannel(sources ? { ...ch, sources } : ch)
+  })
 }
 
 function applyStreamStateToChannel(channel: ChannelInfo): ChannelInfo {
@@ -2548,10 +2558,15 @@ renderScheduleGenreOptions()
 renderScheduleChannelOptions()
 fetchStatus()
 connectChannelsStream()
-// ソースの状態（待避中・待機中など）はストリームに載らないので定期的に取り直す。
-// タブが裏にある間は止め、表に戻ったときにすぐ 1 回取り直す
-setInterval(() => { if (!document.hidden) fetchStatus() }, 5000)
-document.addEventListener('visibilitychange', () => { if (!document.hidden) fetchStatus() })
+// チャンネルとソースの状態はストリーム（snapshot / stats）で届くので、/api/status を取りに行くのは
+// ストリームがつながっていない間だけにする（タブが裏にある間は取りに行かない）
+function channelsStreamOpen() {
+  return channelsWs !== null && channelsWs.readyState === WebSocket.OPEN
+}
+setInterval(() => { if (!document.hidden && !channelsStreamOpen()) fetchStatus() }, 5000)
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !channelsStreamOpen()) fetchStatus()
+})
 setInterval(updateStageInfo, 1000)
 setInterval(refreshScheduleClock, 60000)
 updateStageInfo()

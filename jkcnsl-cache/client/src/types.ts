@@ -113,7 +113,8 @@ export type ChannelsStreamMessage =
       type: 'stats'
       updatedAt: string
       intervalSec: number
-      channels: ChannelsStreamStatsChannel[]
+      // ソースの状態（待避中・待機中など）も毎回入る
+      channels: Array<ChannelsStreamStatsChannel & { sources?: ChannelSource[] }>
     }
   | {
       type: 'programs'

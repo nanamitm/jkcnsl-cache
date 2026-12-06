@@ -344,6 +344,7 @@ Page {
                             Label {
                                 anchors { fill: parent; margins: 4 }
                                 text: modelData.name; font.pixelSize: 10
+                                textFormat: Text.PlainText
                                 color: root.clr.text; wrapMode: Text.WordWrap
                                 verticalAlignment: Text.AlignVCenter
                             }
@@ -442,6 +443,7 @@ Page {
                     Label {
                         width: parent.width
                         text: modelData.title; font.pixelSize: 10; font.weight: Font.Medium
+                        textFormat: Text.PlainText
                         color: "#ffffff"; elide: Text.ElideRight
                     }
                     Label {

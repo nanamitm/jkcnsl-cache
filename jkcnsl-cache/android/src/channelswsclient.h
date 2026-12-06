@@ -39,4 +39,5 @@ private:
     bool       m_connected    = false;
     bool       m_shouldConnect = false;
     int        m_reconnectMs  = 1000;
+    QString    m_lastErrorText;  // 直前に知らせたエラー（同じエラーを繰り返し出さない）
 };

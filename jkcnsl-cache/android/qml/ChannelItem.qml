@@ -96,6 +96,7 @@ ItemDelegate {
 
             Label {
                 text: root.channelName + (root.isHidden && root.manageMode ? "  (非表示)" : "")
+                textFormat: Text.PlainText
                 font.pixelSize: 14
                 font.weight: Font.Medium
                 color: root.isHidden && root.manageMode ? root.clr.sub : root.clr.text
@@ -105,6 +106,7 @@ ItemDelegate {
 
             Label {
                 text: root.programTitle || root.channelVideo
+                textFormat: Text.PlainText
                 font.pixelSize: 11
                 color: root.clr.sub
                 elide: Text.ElideRight
