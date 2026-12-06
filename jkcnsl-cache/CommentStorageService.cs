@@ -219,6 +219,11 @@ public sealed class CommentStorageService : BackgroundService
         }.ToString();
         var conn = new SqliteConnection(cs);
         conn.Open();
+        using (var busyCmd = conn.CreateCommand())
+        {
+            busyCmd.CommandText = "PRAGMA busy_timeout=5000";
+            busyCmd.ExecuteNonQuery();
+        }
         if (!readOnly)
         {
             using var cmd = conn.CreateCommand();
