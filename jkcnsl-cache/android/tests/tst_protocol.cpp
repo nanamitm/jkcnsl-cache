@@ -25,6 +25,15 @@ private slots:
         QCOMPARE(Protocol::webSocketUrl(base, QStringLiteral("/watch/jk1")), expected);
     }
 
+    void httpUrl() {
+        QCOMPARE(Protocol::httpUrl(QStringLiteral("https://example.test"), QStringLiteral("/api/login")),
+                 QStringLiteral("https://example.test/api/login"));
+        QCOMPARE(Protocol::httpUrl(QStringLiteral("https://example.test/"), QStringLiteral("/api/login")),
+                 QStringLiteral("https://example.test/api/login"));
+        QCOMPARE(Protocol::httpUrl(QStringLiteral("  http://localhost:5000///  "), QStringLiteral("/api/programs/schedule")),
+                 QStringLiteral("http://localhost:5000/api/programs/schedule"));
+    }
+
     void cookieForSession() {
         QCOMPARE(Protocol::cookieForSession(QString()), QString());
         QCOMPARE(Protocol::cookieForSession(QStringLiteral("abc")), QStringLiteral("user_session=abc"));

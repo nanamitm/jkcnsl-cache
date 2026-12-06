@@ -16,6 +16,13 @@ QString webSocketUrl(const QString &serverBaseUrl, const QString &path) {
     return url + path;
 }
 
+QString httpUrl(const QString &serverBaseUrl, const QString &path) {
+    QString url = serverBaseUrl.trimmed();
+    while (url.endsWith(QLatin1Char('/')))
+        url.chop(1);
+    return url + path;
+}
+
 QString cookieForSession(const QString &userSession) {
     if (userSession.isEmpty())
         return {};

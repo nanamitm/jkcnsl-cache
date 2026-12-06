@@ -1,4 +1,5 @@
 #include "scheduleservice.h"
+#include "protocol.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -17,14 +18,16 @@ void ScheduleService::fetch(const QString &baseUrl, const QString &date) {
     m_error.clear();
     emit errorChanged();
 
-    QUrl url(baseUrl + QStringLiteral("/api/programs/schedule"));
+    QUrl url(Protocol::httpUrl(baseUrl, QStringLiteral("/api/programs/schedule")));
     if (!date.isEmpty()) {
         QUrlQuery q;
         q.addQueryItem(QStringLiteral("date"), date);
         url.setQuery(q);
     }
 
-    auto *reply = m_nam.get(QNetworkRequest(url));
+    QNetworkRequest req(url);
+    req.setTransferTimeout(15000);
+    auto *reply = m_nam.get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         setLoading(false);
@@ -76,7 +79,7 @@ void ScheduleService::parseResponse(const QByteArray &data) {
 
     m_data = {
         {QStringLiteral("date"),               root[QStringLiteral("date")].toString()},
-        {QStringLiteral("broadcastStartHour"), root[QStringLiteral("broadcastStartHour")].toInt(4)},
+        {QStringLiteral("broadcastStartHour"), root[QStringLiteral("broadcastStartHour")].toInt(5)},
         {QStringLiteral("startAt"),            root[QStringLiteral("startAt")].toString()},
         {QStringLiteral("endAt"),              root[QStringLiteral("endAt")].toString()},
         {QStringLiteral("loaded"),             root[QStringLiteral("loaded")].toBool()},
