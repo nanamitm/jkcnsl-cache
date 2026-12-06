@@ -28,6 +28,7 @@ type metrics struct {
 	posted          atomic.Int64
 	postOK          atomic.Int64
 	postFailed      atomic.Int64
+	watchFailed     atomic.Int64 // /watch connection or handshake failures (not counted as postFailed)
 	lastNo          atomic.Int64
 	latencySamples  atomic.Int64
 	latencyTotalMS  atomic.Int64
@@ -39,6 +40,8 @@ func (m *metrics) resetMeasurement() {
 	m.receiveErrors.Store(0)
 	m.posted.Store(0)
 	m.postOK.Store(0)
+	// posted is reset here, so postFailed must be reset too or the final counts will not add up
+	m.postFailed.Store(0)
 	m.lastNo.Store(0)
 	m.latencySamples.Store(0)
 	m.latencyTotalMS.Store(0)
@@ -299,7 +302,7 @@ func runPoster(
 	conn, _, err := dialer.DialContext(ctx, url, http.Header{})
 	if err != nil {
 		log.Printf("poster client=%d connect failed: %v", id, err)
-		m.postFailed.Add(1)
+		m.watchFailed.Add(1)
 		sendReady(false)
 		return
 	}
@@ -321,7 +324,7 @@ func runPoster(
 		},
 	}); err != nil {
 		log.Printf("poster client=%d startWatching failed: %v", id, err)
-		m.postFailed.Add(1)
+		m.watchFailed.Add(1)
 		sendReady(false)
 		return
 	}
@@ -329,7 +332,7 @@ func runPoster(
 	keepIntervalSec, err := waitWatchRoom(ctx, conn)
 	if err != nil {
 		log.Printf("poster client=%d watch handshake failed: %v", id, err)
-		m.postFailed.Add(1)
+		m.watchFailed.Add(1)
 		sendReady(false)
 		return
 	}
@@ -493,7 +496,7 @@ func printReport(elapsed time.Duration, m *metrics, final bool) {
 		prefix = "final"
 	}
 	fmt.Printf(
-		"%s elapsed=%s connected=%d connectFailed=%d disconnected=%d received=%d recvErr=%d posted=%d postOK=%d postFailed=%d lastNo=%d latencyAvgMs=%d latencyMaxMs=%d\n",
+		"%s elapsed=%s connected=%d connectFailed=%d disconnected=%d received=%d recvErr=%d watchFailed=%d posted=%d postOK=%d postFailed=%d lastNo=%d latencyAvgMs=%d latencyMaxMs=%d\n",
 		prefix,
 		elapsed.Round(time.Second),
 		m.connected.Load(),
@@ -501,6 +504,7 @@ func printReport(elapsed time.Duration, m *metrics, final bool) {
 		m.disconnected.Load(),
 		m.received.Load(),
 		m.receiveErrors.Load(),
+		m.watchFailed.Load(),
 		m.posted.Load(),
 		m.postOK.Load(),
 		m.postFailed.Load(),

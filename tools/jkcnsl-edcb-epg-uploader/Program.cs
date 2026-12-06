@@ -32,6 +32,14 @@ internal static class Program
             var config = configStore.Current;
             ConsoleMode.EnsureFor(option, config);
 
+            // 知らない引数（--dryrun のような打ち間違いを含む）で本番の送信をしないよう、ここで止める
+            if (option.Error is not null)
+            {
+                Console.Error.WriteLine(option.Error);
+                Console.Error.WriteLine(CommandLineOptions.Usage);
+                return 2;
+            }
+
             if (option.InstallAutostart)
             {
                 var result = await AutostartManager.InstallAsync(config, paths.ExecutablePath);
@@ -200,7 +208,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
         if (_notifyIcon.ContextMenuStrip.InvokeRequired)
         {
-            _notifyIcon.ContextMenuStrip.BeginInvoke(() => OnSchedulerStatusChanged(status));
+            try
+            {
+                _notifyIcon.ContextMenuStrip.BeginInvoke(() => OnSchedulerStatusChanged(status));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                // 終了処理中などで渡せないときは捨てる
+            }
             return;
         }
 
@@ -316,6 +331,8 @@ internal sealed class SettingsForm : Form
 
         _baseUrlTextBox = AddTextBoxRow(table, 0, "API URL", config.ImportApi.BaseUrl);
         _apiKeyTextBox = AddTextBoxRow(table, 1, "API Key", config.ImportApi.ApiKey);
+        // 画面をのぞかれても読めないよう伏せ字にする（貼り付けや書き換えはそのままできる）
+        _apiKeyTextBox.UseSystemPasswordChar = true;
         _intervalMinutes = AddNumericRow(table, 2, "送信間隔(分)", config.Scheduler.IntervalMinutes, 1, 1440);
         _startupDelaySeconds = AddNumericRow(table, 3, "起動待機(秒)", config.Scheduler.StartupDelaySeconds, 0, 3600);
         _runImmediatelyCheckBox = AddCheckBoxRow(table, 4, "起動直後に送信", config.Scheduler.RunImmediately);
@@ -538,9 +555,9 @@ internal sealed class SettingsForm : Form
 
     private bool TryBuildEditableConfig(out AppConfig config)
     {
-        if (!Uri.TryCreate(_baseUrlTextBox.Text.Trim(), UriKind.Absolute, out _))
+        if (!ImportApiUrl.TryNormalize(_baseUrlTextBox.Text, out _))
         {
-            MessageBox.Show("API URL の形式が不正です。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show("API URL は http:// または https:// で始まる URL にしてください。", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             config = null!;
             return false;
         }
@@ -611,12 +628,25 @@ internal sealed class SettingsForm : Form
 
         if (InvokeRequired)
         {
-            BeginInvoke(() => OnSchedulerStatusChanged(status));
+            try
+            {
+                BeginInvoke(() => OnSchedulerStatusChanged(status));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                // 閉じかけの画面には渡せないので捨てる
+            }
             return;
         }
 
-        if (!string.Equals(status.Reason, "manual", StringComparison.OrdinalIgnoreCase))
+        if (IsDisposed || !string.Equals(status.Reason, "manual", StringComparison.OrdinalIgnoreCase))
         {
+            return;
+        }
+
+        if (status.Skipped)
+        {
+            ShowStatus("ほかの送信の実行中だったため、今回の手動送信は行いませんでした。");
             return;
         }
 
@@ -988,6 +1018,11 @@ internal sealed class LogViewerForm : Form
 
     private void OnEntryAdded(LogEntry entry)
     {
+        if (IsDisposed)
+        {
+            return;
+        }
+
         if (InvokeRequired)
         {
             BeginInvoke(() => OnEntryAdded(entry));
@@ -1009,6 +1044,9 @@ internal sealed class UploadScheduler : IDisposable
     private readonly AppLogger _logger;
     private readonly SemaphoreSlim _runGate = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
+    // ReloadSchedule で今の待ちを打ち切り、新しい間隔で次回を計算し直すためのもの
+    private readonly object _wakeLock = new();
+    private CancellationTokenSource _wakeCts = new();
     private Task? _loopTask;
     private DateTimeOffset? _nextScheduledAt;
     private DateTimeOffset? _lastCompletedAt;
@@ -1031,31 +1069,78 @@ internal sealed class UploadScheduler : IDisposable
             return;
         }
 
-        _loopTask = Task.Run(async () =>
+        _loopTask = Task.Run(RunLoopAsync);
+    }
+
+    private async Task RunLoopAsync()
+    {
+        try
         {
-            var firstRun = true;
+            var startup = _configStore.Current.Scheduler;
+            if (startup.StartupDelaySeconds > 0)
+            {
+                _nextScheduledAt = DateTimeOffset.Now.AddSeconds(startup.StartupDelaySeconds);
+                PublishStatus("startup-delay");
+                await Task.Delay(TimeSpan.FromSeconds(startup.StartupDelaySeconds), _cts.Token);
+            }
+
+            if (startup.RunImmediately)
+            {
+                await RunOnceAsync("startup", _cts.Token);
+            }
+
+            // 次回は「前回の送信（または起動）から間隔ぶん後」。間隔を変えたら、前回からの経過で計算し直す
+            var lastRunAt = DateTimeOffset.Now;
             while (!_cts.IsCancellationRequested)
             {
-                var config = _configStore.Current.Scheduler;
-                if (firstRun && config.StartupDelaySeconds > 0)
+                try
                 {
-                    _nextScheduledAt = DateTimeOffset.Now.AddSeconds(config.StartupDelaySeconds);
-                    PublishStatus("startup-delay");
-                    await Task.Delay(TimeSpan.FromSeconds(config.StartupDelaySeconds), _cts.Token);
-                }
+                    var interval = TimeSpan.FromMinutes(Math.Max(1, _configStore.Current.Scheduler.IntervalMinutes));
+                    var next = lastRunAt + interval;
+                    _nextScheduledAt = next;
+                    PublishStatus("scheduled");
 
-                if (firstRun && config.RunImmediately)
+                    var wait = next - DateTimeOffset.Now;
+                    if (wait > TimeSpan.Zero && !await WaitUnlessReloadedAsync(wait))
+                    {
+                        continue;
+                    }
+
+                    await RunOnceAsync("scheduled", _cts.Token);
+                    lastRunAt = DateTimeOffset.Now;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    await RunOnceAsync("startup", _cts.Token);
+                    // 想定外の例外でも定期送信を止めない（少し待ってから続ける）
+                    _logger.Error("定期送信のスケジュール処理で例外が発生しました。", ex);
+                    await Task.Delay(TimeSpan.FromMinutes(1), _cts.Token);
                 }
-
-                firstRun = false;
-                _nextScheduledAt = DateTimeOffset.Now.AddMinutes(Math.Max(1, config.IntervalMinutes));
-                PublishStatus("scheduled");
-                await Task.Delay(TimeSpan.FromMinutes(Math.Max(1, config.IntervalMinutes)), _cts.Token);
-                await RunOnceAsync("scheduled", _cts.Token);
             }
-        }, _cts.Token);
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+        }
+    }
+
+    // wait だけ待つ。ReloadSchedule で打ち切られたら false
+    private async Task<bool> WaitUnlessReloadedAsync(TimeSpan wait)
+    {
+        CancellationToken wakeToken;
+        lock (_wakeLock)
+        {
+            wakeToken = _wakeCts.Token;
+        }
+
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token, wakeToken);
+        try
+        {
+            await Task.Delay(wait, linked.Token);
+            return true;
+        }
+        catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+        {
+            return false;
+        }
     }
 
     public void TriggerNow(AppConfig? overrideConfig = null)
@@ -1069,13 +1154,18 @@ internal sealed class UploadScheduler : IDisposable
             catch (OperationCanceledException)
             {
             }
-        }, _cts.Token);
+        });
     }
 
     public void ReloadSchedule()
     {
-        _logger.Info("スケジュール設定を再読み込みしました。次回周期から新設定を使用します。");
-        PublishStatus("reloaded");
+        _logger.Info("スケジュール設定を再読み込みしました。次回の送信時刻を新しい間隔で計算し直します。");
+        lock (_wakeLock)
+        {
+            // 古い CTS は待っている側がまだ参照しているかもしれないので Dispose しない
+            _wakeCts.Cancel();
+            _wakeCts = new CancellationTokenSource();
+        }
     }
 
     private async Task RunOnceAsync(string reason, CancellationToken cancellationToken, AppConfig? overrideConfig = null)
@@ -1083,6 +1173,7 @@ internal sealed class UploadScheduler : IDisposable
         if (!await _runGate.WaitAsync(0, cancellationToken))
         {
             _logger.Info($"送信要求をスキップしました。すでに送信中です。 reason={reason}");
+            PublishStatus(reason, skipped: true);
             return;
         }
 
@@ -1096,7 +1187,7 @@ internal sealed class UploadScheduler : IDisposable
             _lastCompletedAt = DateTimeOffset.Now;
             _lastMessage = result.Success ? "成功" : "失敗";
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _lastCompletedAt = DateTimeOffset.Now;
             _lastMessage = "失敗";
@@ -1104,15 +1195,35 @@ internal sealed class UploadScheduler : IDisposable
         }
         finally
         {
+            // 状態の通知より先に必ず戻す（通知が例外を出しても、以後の送信がすべてスキップされないように）
             _isRunning = false;
-            PublishStatus(reason);
             _runGate.Release();
         }
+
+        PublishStatus(reason);
     }
 
-    private void PublishStatus(string reason)
+    // 画面側のハンドラーが例外を出しても（閉じかけの画面への BeginInvoke など）、スケジューラーは止めない
+    private void PublishStatus(string reason, bool skipped = false)
     {
-        StatusChanged?.Invoke(new SchedulerStatus(_isRunning, reason, _nextScheduledAt, _lastCompletedAt, _lastMessage));
+        var handlers = StatusChanged;
+        if (handlers is null)
+        {
+            return;
+        }
+
+        var status = new SchedulerStatus(_isRunning, reason, _nextScheduledAt, _lastCompletedAt, _lastMessage, skipped);
+        foreach (var handler in handlers.GetInvocationList().Cast<Action<SchedulerStatus>>())
+        {
+            try
+            {
+                handler(status);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("送信状態の通知に失敗しました。", ex);
+            }
+        }
     }
 
     public void Dispose()
@@ -1125,8 +1236,7 @@ internal sealed class UploadScheduler : IDisposable
         catch
         {
         }
-        _cts.Dispose();
-        _runGate.Dispose();
+        // 手動送信のタスクがまだ _cts / _runGate を使っているかもしれないので Dispose しない（終了時だけ呼ばれる）
     }
 }
 
@@ -1135,7 +1245,8 @@ internal readonly record struct SchedulerStatus(
     string Reason,
     DateTimeOffset? NextScheduledAt,
     DateTimeOffset? LastCompletedAt,
-    string? LastMessage);
+    string? LastMessage,
+    bool Skipped = false);
 
 internal sealed class UploadWorker
 {
@@ -1182,6 +1293,15 @@ internal sealed class UploadWorker
             try
             {
                 var programs = edcb.GetPrograms(mapping, config.Window);
+                if (programs.Count == 0)
+                {
+                    // EDCB がまだ番組表を取っていないチャンネルなど。サーバーは 0 件を受け付けない（400）ので送らない
+                    var skipped = $"{mapping.Video}: 0件（送信しません）";
+                    messages.Add(skipped);
+                    _logger.Info(skipped);
+                    continue;
+                }
+
                 var line = $"{mapping.Video}: {programs.Count}件";
                 messages.Add(line);
                 _logger.Info(line);
@@ -1194,6 +1314,15 @@ internal sealed class UploadWorker
             catch (OperationCanceledException)
             {
                 throw;
+            }
+            catch (EdcbUnavailableException ex)
+            {
+                // チャンネルごとに接続タイムアウトを待たないよう、ここで打ち切る
+                hadError = true;
+                var message = $"{mapping.Video}: 失敗 ({ex.Message}) 残りのチャンネルは送信しません";
+                messages.Add(message);
+                _logger.Error(message, null);
+                break;
             }
             catch (Exception ex)
             {
@@ -1245,7 +1374,7 @@ internal sealed class UploadWorker
     {
         var client = new HttpClient
         {
-            BaseAddress = new Uri(config.BaseUrl),
+            BaseAddress = ImportApiUrl.Normalize(config.BaseUrl),
             Timeout = TimeSpan.FromSeconds(Math.Max(1, config.TimeoutSeconds))
         };
 
@@ -1256,6 +1385,40 @@ internal sealed class UploadWorker
 
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         return client;
+    }
+}
+
+internal static class ImportApiUrl
+{
+    // http(s) の絶対 URL に限り、末尾を / にそろえる。末尾に / が無いと、相対パスの
+    // api/admin/epg/import が最後のパス（/jkcnsl など）を置き換えてしまう
+    public static Uri Normalize(string baseUrl)
+    {
+        if (!TryNormalize(baseUrl, out var uri))
+        {
+            throw new InvalidOperationException($"ImportApi.BaseUrl は http(s) の URL にしてください: {baseUrl}");
+        }
+
+        return uri;
+    }
+
+    public static bool TryNormalize(string baseUrl, out Uri uri)
+    {
+        uri = null!;
+        if (!Uri.TryCreate(baseUrl.Trim(), UriKind.Absolute, out var parsed) ||
+            (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps))
+        {
+            return false;
+        }
+
+        var builder = new UriBuilder(parsed);
+        if (!builder.Path.EndsWith('/'))
+        {
+            builder.Path += "/";
+        }
+
+        uri = builder.Uri;
+        return true;
     }
 }
 
@@ -1304,7 +1467,7 @@ internal sealed class EdcbEpgClient : IDisposable
         for (var i = 0; i < ordered.Count; i++)
         {
             var item = ordered[i];
-            var start = new DateTimeOffset(DateTime.SpecifyKind(item.start_time, DateTimeKind.Local));
+            var start = FromEdcbTime(item.start_time);
             var end = ResolveEndAt(item, i + 1 < ordered.Count ? ordered[i + 1] : null);
             if (end is null || end <= start)
             {
@@ -1339,28 +1502,42 @@ internal sealed class EdcbEpgClient : IDisposable
     {
         if (item.DurationFlag != 0 && item.durationSec > 0)
         {
-            return new DateTimeOffset(DateTime.SpecifyKind(item.start_time, DateTimeKind.Local)).AddSeconds(item.durationSec);
+            return FromEdcbTime(item.start_time).AddSeconds(item.durationSec);
         }
 
         if (next is not null && next.StartTimeFlag != 0)
         {
-            return new DateTimeOffset(DateTime.SpecifyKind(next.start_time, DateTimeKind.Local));
+            return FromEdcbTime(next.start_time);
         }
 
         return null;
     }
+
+    // EDCB の時刻は PC のタイムゾーンによらず常に日本時間（ARIB の番組情報のまま）
+    private static readonly TimeSpan EdcbUtcOffset = TimeSpan.FromHours(9);
+
+    private static DateTimeOffset FromEdcbTime(DateTime value)
+        => new(DateTime.SpecifyKind(value, DateTimeKind.Unspecified), EdcbUtcOffset);
 
     private static ulong CreateServiceKey(ushort onid, ushort tsid, ushort sid)
         => ((ulong)onid << 32) | ((ulong)tsid << 16) | sid;
 
     private static void EnsureSuccess(ErrCode err, string message)
     {
+        if (err is ErrCode.CMD_ERR_CONNECT or ErrCode.CMD_ERR_TIMEOUT)
+        {
+            throw new EdcbUnavailableException($"{message} EDCB に接続できません。 err={err}");
+        }
+
         if (err != ErrCode.CMD_SUCCESS)
         {
             throw new InvalidOperationException($"{message} err={err}");
         }
     }
 }
+
+// EDCB（EpgTimerSrv）に接続できないとき。残りのチャンネルも同じく失敗するので、そこで打ち切る
+internal sealed class EdcbUnavailableException(string message) : Exception(message);
 
 internal sealed class ConfigStore
 {
@@ -1455,6 +1632,9 @@ internal sealed class AppLogger
     private readonly Queue<LogEntry> _entries = new();
     private readonly string _logDirectory;
     private const int MaxEntries = 500;
+    // logs/yyyyMMdd.log をこの日数より古いものから消す
+    private const int LogRetentionDays = 30;
+    private DateOnly _lastCleanupDate;
 
     public AppLogger(string logDirectory)
     {
@@ -1488,11 +1668,55 @@ internal sealed class AppLogger
             {
                 _entries.Dequeue();
             }
+
+            // ファイルへの追記もロックの中で 1 つずつ行う。File.AppendAllText は他の書き込みを許さない
+            // 共有モードで開くので、別スレッドと同時に書くと IOException になる。
+            // ログが書けなくても（ディスクがいっぱい・権限がないなど）送信の処理は止めない
+            try
+            {
+                var today = DateOnly.FromDateTime(DateTime.Now);
+                if (today != _lastCleanupDate)
+                {
+                    _lastCleanupDate = today;
+                    DeleteOldLogs(today);
+                }
+
+                var logPath = Path.Combine(_logDirectory, $"{DateTime.Now:yyyyMMdd}.log");
+                File.AppendAllText(logPath, entry + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
         }
 
-        var logPath = Path.Combine(_logDirectory, $"{DateTime.Now:yyyyMMdd}.log");
-        File.AppendAllText(logPath, entry + Environment.NewLine, new UTF8Encoding(false));
-        EntryAdded?.Invoke(entry);
+        try
+        {
+            EntryAdded?.Invoke(entry);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            // 閉じかけのログ画面への通知は捨てる
+        }
+    }
+
+    private void DeleteOldLogs(DateOnly today)
+    {
+        var limit = today.AddDays(-LogRetentionDays);
+        foreach (var path in Directory.EnumerateFiles(_logDirectory, "*.log"))
+        {
+            if (!DateOnly.TryParseExact(Path.GetFileNameWithoutExtension(path), "yyyyMMdd", out var date) || date >= limit)
+            {
+                continue;
+            }
+
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
     }
 }
 
@@ -1676,7 +1900,7 @@ internal static class ConsoleMode
 
     private static bool NeedsConsole(CommandLineOptions option, AppConfig config)
     {
-        if (option.ListServices || option.DryRun || option.InstallAutostart || option.UninstallAutostart || !string.IsNullOrWhiteSpace(option.Channel))
+        if (option.Error is not null || option.ListServices || option.DryRun || option.InstallAutostart || option.UninstallAutostart || !string.IsNullOrWhiteSpace(option.Channel))
         {
             return true;
         }
@@ -1695,31 +1919,61 @@ internal static class ConsoleMode
 
 internal sealed class CommandLineOptions
 {
+    public const string Usage =
+        "使い方: jkcnsl-edcb-epg-uploader.exe [--dry-run] [--channel <jkN>] | --list-services | --install-autostart | --uninstall-autostart\n" +
+        "引数なしで起動すると常駐モードになります。";
+
     public bool DryRun { get; private init; }
     public bool ListServices { get; private init; }
     public bool InstallAutostart { get; private init; }
     public bool UninstallAutostart { get; private init; }
     public string? Channel { get; private init; }
+    // 解釈できない引数があったときの説明（null なら問題なし）
+    public string? Error { get; private init; }
 
     public static CommandLineOptions Parse(string[] args)
     {
+        bool dryRun = false, listServices = false, install = false, uninstall = false;
         string? channel = null;
-        for (var i = 0; i < args.Length; i++)
+        string? error = null;
+        for (var i = 0; i < args.Length && error is null; i++)
         {
-            if (string.Equals(args[i], "--channel", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            switch (args[i].ToLowerInvariant())
             {
-                channel = args[i + 1];
-                i++;
+                case "--dry-run":
+                    dryRun = true;
+                    break;
+                case "--list-services":
+                    listServices = true;
+                    break;
+                case "--install-autostart":
+                    install = true;
+                    break;
+                case "--uninstall-autostart":
+                    uninstall = true;
+                    break;
+                case "--channel":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(args[i + 1]))
+                    {
+                        error = "--channel にはチャンネル（例: jk171）を指定してください。";
+                        break;
+                    }
+                    channel = args[++i];
+                    break;
+                default:
+                    error = $"不明な引数です: {args[i]}";
+                    break;
             }
         }
 
         return new CommandLineOptions
         {
-            DryRun = args.Contains("--dry-run", StringComparer.OrdinalIgnoreCase),
-            ListServices = args.Contains("--list-services", StringComparer.OrdinalIgnoreCase),
-            InstallAutostart = args.Contains("--install-autostart", StringComparer.OrdinalIgnoreCase),
-            UninstallAutostart = args.Contains("--uninstall-autostart", StringComparer.OrdinalIgnoreCase),
-            Channel = channel
+            DryRun = dryRun,
+            ListServices = listServices,
+            InstallAutostart = install,
+            UninstallAutostart = uninstall,
+            Channel = channel,
+            Error = error
         };
     }
 }
