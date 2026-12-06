@@ -30,12 +30,14 @@ builder.Services.AddSingleton<jkcnsl_cache.Nichan.NichanBoardService>();
 builder.Services.AddSingleton<jkcnsl_cache.Nichan.NichanBoardCatalog>();
 builder.Services.AddSingleton<jkcnsl_cache.Nichan.NichanMomentumService>();
 builder.Services.AddResponseCompression(o => o.EnableForHttps = true);
+// ホストはサービスを登録と逆の順に止める。コメント保存は最後に止めて、チャンネル停止までに
+// 届いたコメントも書き出せるよう、最初に登録する。
+builder.Services.AddHostedService(sp => sp.GetRequiredService<CommentStorageService>());
 builder.Services.AddHostedService<ChannelMonitorService>();
 builder.Services.AddHostedService<ChannelsStatsBroadcastService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<MetricsService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<EpgStorageService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ProgramInfoService>());
-builder.Services.AddHostedService(sp => sp.GetRequiredService<CommentStorageService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<jkcnsl_cache.Nichan.NichanMomentumService>());
 builder.Services.AddOutputCache();
 

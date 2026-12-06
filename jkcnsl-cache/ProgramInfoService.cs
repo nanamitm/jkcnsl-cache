@@ -20,7 +20,6 @@ public sealed class ProgramInfoService : BackgroundService
     private readonly Dictionary<string, ProgramInfo> _currentPrograms = new();
     private readonly Dictionary<string, List<EpgProgram>> _epgPrograms = new();
     private readonly HashSet<DateOnly> _loadedBroadcastDates = new();
-    private DateOnly? _loadedNhkBroadcastDate;
     private DateOnly? _loadedAtxBroadcastDate;
     private DateOnly? _loadedOujBroadcastDate;
     private DateOnly? _loadedBs4SubChannelBroadcastDate;
@@ -29,8 +28,11 @@ public sealed class ProgramInfoService : BackgroundService
     private DateTimeOffset _lastFetchUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastImportUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastRefreshFailureUtc = DateTimeOffset.MinValue;
-    private DateTimeOffset _lastNhkFetchUtc = DateTimeOffset.MinValue;
-    private DateTimeOffset _lastNhkAttemptUtc = DateTimeOffset.MinValue;
+    // NHK 番組API はサービス（チャンネル）ごとに取得状況を持つ。1 サービスの失敗で
+    // 他のサービスの更新間隔（既定 12 時間）に巻き込まれないようにするため。
+    private readonly Dictionary<string, NhkServiceState> _nhkStates = new(StringComparer.Ordinal);
+    private bool _nhkKeyMissingLogged;
+    private bool _avoidWindowLogged;
     private DateTimeOffset _lastAtxFetchUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastAtxAttemptUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastOujFetchUtc = DateTimeOffset.MinValue;
@@ -99,6 +101,18 @@ public sealed class ProgramInfoService : BackgroundService
     public ProgramInfoService(IConfiguration config, ILogger<ProgramInfoService> logger,
         ChannelsStreamBroadcaster broadcaster, ChannelCatalog channelCatalog,
         EpgStorageService epgStorage)
+        : this(config, logger, broadcaster, channelCatalog, epgStorage, new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            AutomaticDecompression = System.Net.DecompressionMethods.All,
+        })
+    {
+    }
+
+    // テスト用: 外部EPGへの通信を差し替える
+    internal ProgramInfoService(IConfiguration config, ILogger<ProgramInfoService> logger,
+        ChannelsStreamBroadcaster broadcaster, ChannelCatalog channelCatalog,
+        EpgStorageService epgStorage, HttpMessageHandler handler)
     {
         _config = config;
         _logger = logger;
@@ -107,12 +121,7 @@ public sealed class ProgramInfoService : BackgroundService
         _epgStorage = epgStorage;
         _timeZone = ResolveTimeZone(config["CacheServer:BroadcastTimeZone"] ?? "Asia/Tokyo");
         _nhkArea = config["CacheServer:NhkProgramApi:Area"] ?? "130";
-        _http = new HttpClient(new SocketsHttpHandler
-        {
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-            AutomaticDecompression = System.Net.DecompressionMethods.All,
-        })
-        { Timeout = TimeSpan.FromSeconds(15) };
+        _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
         _http.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "*/*");
         _http.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "ja");
         _http.DefaultRequestHeaders.TryAddWithoutValidation("Origin", "https://tver.jp");
@@ -220,13 +229,23 @@ public sealed class ProgramInfoService : BackgroundService
                 {
                     if (now - _lastRefreshFailureUtc >= failureRetryInterval)
                     {
-                        if (hasLoaded && await DelayIfEpgUpdateAvoidWindowAsync(now, stoppingToken))
+                        // 更新回避時間帯（既定 04:55〜05:10）は、今日の番組表が手元にあれば取得を見送る。
+                        // 放送日が 5:00 に切り替わった直後（翌日分が未取得）もここで見送られる。
+                        // 待つ間もループは回し続け、現在番組の評価・配信は止めない。
+                        if (ShouldPostponeRefresh(now, broadcastDate))
                         {
-                            now = DateTimeOffset.UtcNow;
-                            broadcastDate = GetBroadcastDate(now);
+                            if (!_avoidWindowLogged)
+                            {
+                                _logger.LogInformation("[ProgramInfo] EPG 更新回避時間帯のため取得を見送ります");
+                                _avoidWindowLogged = true;
+                            }
                         }
-                        await RefreshEpgWithTimeoutAsync(broadcastDate, stoppingToken);
-                        _lastRefreshFailureUtc = DateTimeOffset.MinValue;
+                        else
+                        {
+                            _avoidWindowLogged = false;
+                            await RefreshEpgWithTimeoutAsync(broadcastDate, stoppingToken);
+                            _lastRefreshFailureUtc = DateTimeOffset.MinValue;
+                        }
                     }
                 }
 
@@ -269,46 +288,16 @@ public sealed class ProgramInfoService : BackgroundService
         }
     }
 
-    private async Task RefreshEpgAsync(DateOnly broadcastDate, CancellationToken ct)
+    internal async Task RefreshEpgAsync(DateOnly broadcastDate, CancellationToken ct)
     {
         var newEpgPrograms = new Dictionary<string, List<EpgProgram>>();
         var jikkyoToTVer = CreateTVerProgramMap();
         var targets = jikkyoToTVer.Values.Select(info => (info.Type, info.Area)).Distinct().ToArray();
 
         await FetchTVerProgramsAsync(broadcastDate, newEpgPrograms, jikkyoToTVer, targets, ct);
-        await FetchTVerProgramsAsync(broadcastDate.AddDays(1), newEpgPrograms, jikkyoToTVer, targets, ct);
 
         var now = DateTimeOffset.UtcNow;
-        var nhkRefreshInterval = TimeSpan.FromSeconds(Math.Max(3600,
-            _config.GetValue<int>("CacheServer:NhkProgramApi:UpdateIntervalSeconds", 43200)));
-        var nhkFailureRetryInterval = TimeSpan.FromSeconds(Math.Max(300,
-            _config.GetValue<int>("CacheServer:NhkProgramApi:FailureRetrySeconds", 1800)));
-
-        if (_loadedNhkBroadcastDate != broadcastDate || now - _lastNhkFetchUtc >= nhkRefreshInterval)
-        {
-            if (now - _lastNhkAttemptUtc >= nhkFailureRetryInterval)
-            {
-                _lastNhkAttemptUtc = now;
-                if (await FetchNhkProgramsAsync(broadcastDate, newEpgPrograms, ct))
-                {
-                    CopyMissingExistingNhkPrograms(broadcastDate, newEpgPrograms);
-                    _loadedNhkBroadcastDate = broadcastDate;
-                    _lastNhkFetchUtc = now;
-                }
-                else
-                {
-                    CopyExistingNhkPrograms(broadcastDate, newEpgPrograms);
-                }
-            }
-            else
-            {
-                CopyExistingNhkPrograms(broadcastDate, newEpgPrograms);
-            }
-        }
-        else
-        {
-            CopyExistingNhkPrograms(broadcastDate, newEpgPrograms);
-        }
+        await RefreshNhkProgramsAsync(broadcastDate, now, newEpgPrograms, ct);
 
         var atxRefreshInterval = TimeSpan.FromSeconds(Math.Max(21600,
             _config.GetValue<int>("CacheServer:AtxProgram:UpdateIntervalSeconds", 86400)));
@@ -460,12 +449,14 @@ public sealed class ProgramInfoService : BackgroundService
             CopyExistingBsFujiSubChannelPrograms(broadcastDate, newEpgPrograms);
         }
 
-        OverlayImportedPrograms(newEpgPrograms,
-            CreateBroadcastBoundary(broadcastDate),
-            CreateBroadcastBoundary(broadcastDate.AddDays(2)));
-
         lock (_lock)
         {
+            // 外部インポートの反映は、差し替えと同じロックの中で DB から読む。
+            // ロックの外で読むと、その後に届いたインポート（メモリへの反映）が差し替えで消えてしまう。
+            OverlayImportedPrograms(newEpgPrograms,
+                CreateBroadcastBoundary(broadcastDate),
+                CreateBroadcastBoundary(broadcastDate.AddDays(2)));
+
             _epgPrograms.Clear();
             foreach (var (jkId, programs) in newEpgPrograms)
                 _epgPrograms[jkId] = programs.OrderBy(program => program.StartAt).ToList();
@@ -515,15 +506,23 @@ public sealed class ProgramInfoService : BackgroundService
         return (normalized.Count, changed);
     }
 
-    private async Task<bool> DelayIfEpgUpdateAvoidWindowAsync(DateTimeOffset nowUtc, CancellationToken ct)
+    internal bool ShouldPostponeRefresh(DateTimeOffset nowUtc, DateOnly broadcastDate)
+    {
+        bool hasTodayPrograms;
+        lock (_lock)
+            hasTodayPrograms = _loadedBroadcastDates.Contains(broadcastDate);
+        return hasTodayPrograms && IsInEpgUpdateAvoidWindow(nowUtc);
+    }
+
+    internal bool IsInEpgUpdateAvoidWindow(DateTimeOffset nowUtc)
     {
         if (!_config.GetValue<bool>("CacheServer:EpgUpdateAvoidWindow:Enabled", true))
             return false;
 
         var startText = _config["CacheServer:EpgUpdateAvoidWindow:Start"] ?? "04:55";
         var endText = _config["CacheServer:EpgUpdateAvoidWindow:End"] ?? "05:10";
-        if (!TimeOnly.TryParse(startText, out var start) ||
-            !TimeOnly.TryParse(endText, out var end))
+        if (!TimeOnly.TryParse(startText, System.Globalization.CultureInfo.InvariantCulture, out var start) ||
+            !TimeOnly.TryParse(endText, System.Globalization.CultureInfo.InvariantCulture, out var end))
         {
             _logger.LogWarning("[ProgramInfo] EPG 更新回避時間帯の設定を解析できません: start={Start} end={End}",
                 startText, endText);
@@ -531,64 +530,90 @@ public sealed class ProgramInfoService : BackgroundService
         }
 
         var localNow = TimeZoneInfo.ConvertTime(nowUtc, _timeZone);
-        var localTime = TimeOnly.FromDateTime(localNow.DateTime);
-        if (!IsTimeInWindow(localTime, start, end))
-            return false;
-
-        var endDate = DateOnly.FromDateTime(localNow.DateTime);
-        if (end <= start && localTime >= start)
-            endDate = endDate.AddDays(1);
-        var delayUntilLocal = new DateTimeOffset(endDate.ToDateTime(end),
-            _timeZone.GetUtcOffset(endDate.ToDateTime(end)));
-        var delay = delayUntilLocal - localNow;
-        if (delay <= TimeSpan.Zero)
-            return false;
-
-        _logger.LogInformation("[ProgramInfo] EPG 更新回避時間帯のため取得を延期します: now={Now} until={Until} delay={DelaySeconds}s",
-            localNow.ToString("HH:mm:ss"), delayUntilLocal.ToString("HH:mm:ss"), Math.Ceiling(delay.TotalSeconds));
-        await Task.Delay(delay, ct);
-        return true;
+        return IsTimeInWindow(TimeOnly.FromDateTime(localNow.DateTime), start, end);
     }
 
+    // TVer はエリアごとに当日・翌日分を取得する。1 エリアの失敗で全体（NHK・AT-X 等を含む）の
+    // 更新を止めないよう、失敗したエリアのチャンネルは前回の番組表を引き継ぐ。
+    // 全エリアで失敗したときだけ例外にして、通常の失敗時の再試行に任せる。
     private async Task FetchTVerProgramsAsync(DateOnly broadcastDate,
         Dictionary<string, List<EpgProgram>> epgPrograms,
         IReadOnlyDictionary<string, TVerBroadcasterInfo> jikkyoToTVer,
         (string Type, int Area)[] targets,
         CancellationToken ct)
     {
+        var failed = 0;
+        Exception? lastError = null;
         foreach (var (type, area) in targets)
         {
-            var urlDate = HttpUtility.UrlEncode($"{broadcastDate:yyyy/MM/dd}");
-            var url = $"https://service-api.tver.jp/api/v1/callEPGv2?date={urlDate}&area={area}&type={type}";
-            _logger.LogDebug("[ProgramInfo] TVer EPG を取得します: date={Date} area={Area} type={Type}",
-                broadcastDate, area, type);
-            using var response = await _http.GetAsync(url, ct);
-            response.EnsureSuccessStatusCode();
+            var areaPrograms = new Dictionary<string, List<EpgProgram>>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var date in new[] { broadcastDate, broadcastDate.AddDays(1) })
+                    await FetchTVerAreaAsync(date, type, area, areaPrograms, jikkyoToTVer, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                failed++;
+                lastError = ex;
+                _logger.LogWarning(ex, "[ProgramInfo] TVer EPG 取得に失敗しました。このエリアは前回の番組表を使います: area={Area} type={Type}",
+                    area, type);
+                lock (_lock)
+                {
+                    foreach (var (jkId, info) in jikkyoToTVer)
+                    {
+                        if (info.Type == type && info.Area == area &&
+                            _epgPrograms.TryGetValue(jkId, out var previous))
+                            epgPrograms[jkId] = previous.ToList();
+                    }
+                }
+                continue;
+            }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(ct);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-            if (!doc.RootElement.TryGetProperty("result", out var result) ||
-                !result.TryGetProperty("contents", out var contents) ||
-                contents.ValueKind != JsonValueKind.Array)
+            foreach (var (jkId, programs) in areaPrograms)
+                AddPrograms(epgPrograms, jkId, programs);
+        }
+
+        if (targets.Length > 0 && failed == targets.Length)
+            throw new InvalidOperationException("TVer EPG を全エリアで取得できませんでした", lastError);
+    }
+
+    private async Task FetchTVerAreaAsync(DateOnly broadcastDate, string type, int area,
+        Dictionary<string, List<EpgProgram>> epgPrograms,
+        IReadOnlyDictionary<string, TVerBroadcasterInfo> jikkyoToTVer,
+        CancellationToken ct)
+    {
+        var urlDate = HttpUtility.UrlEncode($"{broadcastDate:yyyy/MM/dd}");
+        var url = $"https://service-api.tver.jp/api/v1/callEPGv2?date={urlDate}&area={area}&type={type}";
+        _logger.LogDebug("[ProgramInfo] TVer EPG を取得します: date={Date} area={Area} type={Type}",
+            broadcastDate, area, type);
+        using var response = await _http.GetAsync(url, ct);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        if (!doc.RootElement.TryGetProperty("result", out var result) ||
+            !result.TryGetProperty("contents", out var contents) ||
+            contents.ValueKind != JsonValueKind.Array)
+            return;
+
+        foreach (var content in contents.EnumerateArray())
+        {
+            if (!content.TryGetProperty("broadcaster", out var broadcaster) ||
+                !broadcaster.TryGetProperty("id", out var broadcasterIdElement) ||
+                !int.TryParse(broadcasterIdElement.GetString(), out var broadcasterId))
                 continue;
 
-            foreach (var content in contents.EnumerateArray())
-            {
-                if (!content.TryGetProperty("broadcaster", out var broadcaster) ||
-                    !broadcaster.TryGetProperty("id", out var broadcasterIdElement) ||
-                    !int.TryParse(broadcasterIdElement.GetString(), out var broadcasterId))
-                    continue;
+            var jkIds = jikkyoToTVer
+                .Where(kv => kv.Value.Type == type && kv.Value.Area == area && kv.Value.BroadcasterId == broadcasterId)
+                .Select(kv => kv.Key)
+                .ToArray();
+            if (jkIds.Length == 0) continue;
 
-                var jkIds = jikkyoToTVer
-                    .Where(kv => kv.Value.Type == type && kv.Value.Area == area && kv.Value.BroadcasterId == broadcasterId)
-                    .Select(kv => kv.Key)
-                    .ToArray();
-                if (jkIds.Length == 0) continue;
-
-                var programs = ParsePrograms(content);
-                foreach (var jkId in jkIds)
-                    AddPrograms(epgPrograms, jkId, programs);
-            }
+            var programs = ParsePrograms(content);
+            foreach (var jkId in jkIds)
+                AddPrograms(epgPrograms, jkId, programs);
         }
     }
 
@@ -665,36 +690,6 @@ public sealed class ProgramInfoService : BackgroundService
         }
 
         return map;
-    }
-
-    private void CopyExistingNhkPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms)
-    {
-        if (_loadedNhkBroadcastDate != broadcastDate)
-            return;
-
-        lock (_lock)
-        {
-            foreach (var jkId in JikkyoToNhkService.Keys)
-            {
-                if (_epgPrograms.TryGetValue(jkId, out var programs))
-                    epgPrograms[jkId] = programs;
-            }
-        }
-    }
-
-    private void CopyMissingExistingNhkPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms)
-    {
-        if (_loadedNhkBroadcastDate != broadcastDate)
-            return;
-
-        lock (_lock)
-        {
-            foreach (var jkId in JikkyoToNhkService.Keys)
-            {
-                if (!epgPrograms.ContainsKey(jkId) && _epgPrograms.TryGetValue(jkId, out var programs))
-                    epgPrograms[jkId] = programs;
-            }
-        }
     }
 
     private void CopyExistingAtxPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms)
@@ -969,75 +964,119 @@ public sealed class ProgramInfoService : BackgroundService
         }
     }
 
-    private async Task<bool> FetchNhkProgramsAsync(DateOnly broadcastDate,
+    // NHK 番組API で当日・翌日の 2 日分を取得し、同じ時間帯の TVer の番組を置き換える。
+    // API は 1 リクエスト 1 日分（5:00〜翌 5:00）なので、翌日分も取らないと
+    // 番組表 API で「明日」を開いたときに NHK 系チャンネルが空になる。
+    private async Task RefreshNhkProgramsAsync(DateOnly broadcastDate, DateTimeOffset now,
         Dictionary<string, List<EpgProgram>> epgPrograms, CancellationToken ct)
     {
+        var refreshInterval = TimeSpan.FromSeconds(Math.Max(3600,
+            _config.GetValue<int>("CacheServer:NhkProgramApi:UpdateIntervalSeconds", 43200)));
+        var failureRetryInterval = TimeSpan.FromSeconds(Math.Max(300,
+            _config.GetValue<int>("CacheServer:NhkProgramApi:FailureRetrySeconds", 1800)));
         var nhkApiKey = _config["CacheServer:NhkProgramApi:API_Key"]
             ?? _config["CacheServer:NhkProgramApi:ApiKey"];
+
         if (string.IsNullOrWhiteSpace(nhkApiKey))
         {
-            _logger.LogInformation("[ProgramInfo] NHK 番組APIキーが未設定のため NHK EPG 取得をスキップします");
-            return false;
+            if (!_nhkKeyMissingLogged)
+            {
+                _logger.LogInformation("[ProgramInfo] NHK 番組APIキーが未設定のため NHK EPG 取得をスキップします");
+                _nhkKeyMissingLogged = true;
+            }
         }
-
-        var successCount = 0;
-        foreach (var (jkId, service) in JikkyoToNhkService)
+        else
         {
-            try
+            foreach (var (jkId, service) in JikkyoToNhkService)
             {
-                var url = "https://program-api.nhk.jp/v3/papiPgDateTv" +
-                    $"?service={HttpUtility.UrlEncode(service)}" +
-                    $"&area={HttpUtility.UrlEncode(_nhkArea)}" +
-                    $"&date={broadcastDate:yyyy-MM-dd}" +
-                    $"&key={HttpUtility.UrlEncode(nhkApiKey)}";
+                if (!_nhkStates.TryGetValue(jkId, out var state))
+                    _nhkStates[jkId] = state = new NhkServiceState();
 
-                _logger.LogDebug("[ProgramInfo] NHK EPG を取得します: date={Date} area={Area} service={Service}",
-                    broadcastDate, _nhkArea, service);
-                using var response = await _http.GetAsync(url, ct);
-                _logger.LogDebug("[ProgramInfo] NHK EPG 応答: status={StatusCode} date={Date} area={Area} service={Service}",
-                    (int)response.StatusCode, broadcastDate, _nhkArea, service);
-                if (!response.IsSuccessStatusCode)
-                {
-                    var body = await response.Content.ReadAsStringAsync(ct);
-                    _logger.LogWarning("[ProgramInfo] NHK EPG 取得 HTTP {StatusCode}: date={Date} area={Area} service={Service} body={Body}",
-                        (int)response.StatusCode, broadcastDate, _nhkArea, service, TruncateLogBody(body));
+                var due = state.LoadedDate != broadcastDate || now - state.FetchedAt >= refreshInterval;
+                if (!due || now - state.AttemptAt < failureRetryInterval)
                     continue;
+                state.AttemptAt = now;
+
+                var today = await FetchNhkServiceAsync(nhkApiKey, service, broadcastDate, ct);
+                if (today == null)
+                    continue;
+                var tomorrow = await FetchNhkServiceAsync(nhkApiKey, service, broadcastDate.AddDays(1), ct);
+
+                state.Programs = today.Concat(tomorrow ?? [])
+                    .GroupBy(program => program.StartAt)
+                    .Select(group => group.First())
+                    .OrderBy(program => program.StartAt)
+                    .ToList();
+                // 翌日分だけ失敗したときは当日分を使いつつ、失敗時の再試行間隔で取り直す
+                if (tomorrow != null)
+                {
+                    state.LoadedDate = broadcastDate;
+                    state.FetchedAt = now;
                 }
 
-                await using var stream = await response.Content.ReadAsStreamAsync(ct);
-                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-                _logger.LogDebug("[ProgramInfo] NHK EPG JSON を解析しました: date={Date} area={Area} service={Service} keys={Keys}",
-                    broadcastDate, _nhkArea, service, GetJsonKeys(doc.RootElement));
-                if (!TryGetNhkProgramArray(doc.RootElement, service, out var programs))
-                {
-                    _logger.LogWarning("[ProgramInfo] NHK EPG に番組リストがありません: date={Date} area={Area} service={Service} keys={Keys}",
-                        broadcastDate, _nhkArea, service, GetJsonKeys(doc.RootElement));
-                    continue;
-                }
-
-                var parsedPrograms = ParseNhkPrograms(programs);
-                if (parsedPrograms.Count == 0)
-                {
-                    _logger.LogWarning("[ProgramInfo] NHK EPG の番組解析結果が0件です: date={Date} area={Area} service={Service}",
-                        broadcastDate, _nhkArea, service);
-                    continue;
-                }
-
-                epgPrograms[jkId] = parsedPrograms;
-                successCount++;
-                _logger.LogInformation("[ProgramInfo] NHK EPG を更新しました: date={Date} area={Area} service={Service} channel={Channel} count={Count} genres={GenreCount}",
-                    broadcastDate, _nhkArea, service, jkId, parsedPrograms.Count,
-                    parsedPrograms.Count(program => program.GenreCode != null));
-            }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "[ProgramInfo] NHK EPG 取得に失敗しました: date={Date} area={Area} service={Service} errorType={ErrorType} error={Error}",
-                    broadcastDate, _nhkArea, service, ex.GetType().Name, ex.Message);
+                _logger.LogInformation("[ProgramInfo] NHK EPG を更新しました: date={Date} area={Area} service={Service} channel={Channel} count={Count} nextDay={NextDay}",
+                    broadcastDate, _nhkArea, service, jkId, state.Programs.Count, tomorrow != null);
             }
         }
 
-        return successCount > 0;
+        var nhkPrograms = _nhkStates
+            .Where(kv => kv.Value.Programs.Count > 0)
+            .ToDictionary(kv => kv.Key, kv => kv.Value.Programs, StringComparer.Ordinal);
+        OverlayProgramMap(epgPrograms, nhkPrograms);
+    }
+
+    // 1 サービス 1 日分を取得する。失敗したときは null
+    private async Task<List<EpgProgram>?> FetchNhkServiceAsync(string nhkApiKey, string service,
+        DateOnly broadcastDate, CancellationToken ct)
+    {
+        try
+        {
+            var url = "https://program-api.nhk.jp/v3/papiPgDateTv" +
+                $"?service={HttpUtility.UrlEncode(service)}" +
+                $"&area={HttpUtility.UrlEncode(_nhkArea)}" +
+                $"&date={broadcastDate:yyyy-MM-dd}" +
+                $"&key={HttpUtility.UrlEncode(nhkApiKey)}";
+
+            _logger.LogDebug("[ProgramInfo] NHK EPG を取得します: date={Date} area={Area} service={Service}",
+                broadcastDate, _nhkArea, service);
+            using var response = await _http.GetAsync(url, ct);
+            _logger.LogDebug("[ProgramInfo] NHK EPG 応答: status={StatusCode} date={Date} area={Area} service={Service}",
+                (int)response.StatusCode, broadcastDate, _nhkArea, service);
+            if (!response.IsSuccessStatusCode)
+            {
+                var body = await response.Content.ReadAsStringAsync(ct);
+                _logger.LogWarning("[ProgramInfo] NHK EPG 取得 HTTP {StatusCode}: date={Date} area={Area} service={Service} body={Body}",
+                    (int)response.StatusCode, broadcastDate, _nhkArea, service, TruncateLogBody(body));
+                return null;
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            _logger.LogDebug("[ProgramInfo] NHK EPG JSON を解析しました: date={Date} area={Area} service={Service} keys={Keys}",
+                broadcastDate, _nhkArea, service, GetJsonKeys(doc.RootElement));
+            if (!TryGetNhkProgramArray(doc.RootElement, service, out var programs))
+            {
+                _logger.LogWarning("[ProgramInfo] NHK EPG に番組リストがありません: date={Date} area={Area} service={Service} keys={Keys}",
+                    broadcastDate, _nhkArea, service, GetJsonKeys(doc.RootElement));
+                return null;
+            }
+
+            var parsedPrograms = ParseNhkPrograms(programs);
+            if (parsedPrograms.Count == 0)
+            {
+                _logger.LogWarning("[ProgramInfo] NHK EPG の番組解析結果が0件です: date={Date} area={Area} service={Service}",
+                    broadcastDate, _nhkArea, service);
+                return null;
+            }
+            return parsedPrograms;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[ProgramInfo] NHK EPG 取得に失敗しました: date={Date} area={Area} service={Service} errorType={ErrorType} error={Error}",
+                broadcastDate, _nhkArea, service, ex.GetType().Name, ex.Message);
+            return null;
+        }
     }
 
     private async Task<bool> FetchOujProgramsAsync(DateOnly broadcastDate,
@@ -2083,6 +2122,14 @@ public sealed class ProgramInfoService : BackgroundService
     }
 
     private sealed record TVerBroadcasterInfo(string Type, int Area, int BroadcasterId);
+
+    private sealed class NhkServiceState
+    {
+        public DateOnly? LoadedDate;
+        public DateTimeOffset FetchedAt = DateTimeOffset.MinValue;
+        public DateTimeOffset AttemptAt = DateTimeOffset.MinValue;
+        public List<EpgProgram> Programs = [];
+    }
     private sealed record AtxProgramStart(DateTimeOffset StartAt, string Title);
 }
 

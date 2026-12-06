@@ -32,6 +32,11 @@ public class NicovideoSearchService
 
     private sealed record SearchLogState(string LvId, bool IsReserved, DateTime? ScheduledStartUtc);
 
+    // 検索ページの取得に失敗したときの再試行間隔（通常の検索間隔より短く）
+    private static readonly TimeSpan FailureRetryInterval = TimeSpan.FromMinutes(2);
+    // タイトル照合に使う全チャンネル名（"BS10" と "BS10スターチャンネル" のような包含関係を判定するため）
+    private readonly string[] _allChannelNames;
+
     public NicovideoSearchService(IConfiguration config, ILogger<NicovideoSearchService> logger,
         ChannelCatalog channelCatalog)
     {
@@ -79,6 +84,19 @@ public class NicovideoSearchService
 
         _officialChIds = officialChIds;
         _searchNames = searchNames;
+        _allChannelNames = channelCatalog.All.Select(c => c.Name).Distinct().ToArray();
+    }
+
+    // タイトルに含まれるチャンネル名のうち最も長いものが name のときだけ一致とする。
+    // 部分一致だけだと、"BS10" が "BS10スターチャンネル" の配信にも一致してしまう。
+    internal static bool TitleMatchesChannel(string title, string name, IEnumerable<string> allNames)
+    {
+        if (!title.Contains(name, StringComparison.OrdinalIgnoreCase))
+            return false;
+        return !allNames.Any(other =>
+            other.Length > name.Length &&
+            other.Contains(name, StringComparison.OrdinalIgnoreCase) &&
+            title.Contains(other, StringComparison.OrdinalIgnoreCase));
     }
 
     // NicovideoUpstreamChannel から呼ばれる：次の検索バッチ結果が来るまでブロック
@@ -108,26 +126,30 @@ public class NicovideoSearchService
         _logger.LogInformation("[SearchService] 開始 (間隔={Min}分, 対象={Channels})",
             (int)_interval.TotalMinutes, string.Join(", ", _searchNames.Keys));
 
-        // 初回は即時実行
-        await RunCycleAsync(ct);
-
-        using var timer = new PeriodicTimer(_interval);
-        while (await timer.WaitForNextTickAsync(ct))
-            await RunCycleAsync(ct);
+        // 初回は即時実行。検索ページを取得できなかったときは結果を配らず（「配信なし」と
+        // 区別できなくなるため）、短い間隔でやり直す。待っているチャンネルはそのまま待ち続ける。
+        while (true)
+        {
+            var ok = await RunCycleAsync(ct);
+            await Task.Delay(ok ? _interval : Min(_interval, FailureRetryInterval), ct);
+        }
     }
 
-    private async Task RunCycleAsync(CancellationToken ct)
+    private static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
+
+    private async Task<bool> RunCycleAsync(CancellationToken ct)
     {
         IReadOnlyDictionary<string, NicovideoSearchResult?> results;
         try
         {
             results = await SearchAllAsync(ct);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "[SearchService] 検索サイクルでエラー");
-            results = _searchNames.Keys.ToDictionary(k => k, _ => (NicovideoSearchResult?)null);
+            _logger.LogWarning(ex, "[SearchService] 検索に失敗しました。{Seconds}秒後に再試行します",
+                (int)Min(_interval, FailureRetryInterval).TotalSeconds);
+            return false;
         }
 
         // キャッシュを更新してから TCS を発火
@@ -136,6 +158,7 @@ public class NicovideoSearchService
             new TaskCompletionSource<IReadOnlyDictionary<string, NicovideoSearchResult?>>(
                 TaskCreationOptions.RunContinuationsAsynchronously));
         tcs.SetResult(results);
+        return true;
     }
 
     private async Task<IReadOnlyDictionary<string, NicovideoSearchResult?>> SearchAllAsync(CancellationToken ct)
@@ -149,12 +172,15 @@ public class NicovideoSearchService
         _logger.LogDebug("[SearchService] onair={OnairCount}件, reserved={ReservedCount}件",
             onairPairs.Count, reservedPairs.Count);
 
+        // 同じ名前のチャンネル（放送大学テレビ jk231/jk232 など）が同じ枠を取り合わないよう、
+        // 1 サイクルの中で 1 つの枠は 1 チャンネルにだけ割り当てる
+        var assigned = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (channel, name) in _searchNames)
         {
             // onair から一致するものを検索
             foreach (var (lvId, title) in onairPairs)
             {
-                if (!title.Contains(name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (assigned.Contains(lvId) || !TitleMatchesChannel(title, name, _allChannelNames)) continue;
                 if (_officialChIds[channel] is { } chId &&
                     await IsOfficialStreamAsync(lvId, chId, ct))
                 {
@@ -162,6 +188,7 @@ public class NicovideoSearchService
                     continue;
                 }
                 results[channel] = new NicovideoSearchResult(lvId, null);
+                assigned.Add(lvId);
                 LogResultChange(channel, results[channel], title);
                 break;
             }
@@ -170,7 +197,7 @@ public class NicovideoSearchService
             // reserved から一致するものを検索
             foreach (var (lvId, title) in reservedPairs)
             {
-                if (!title.Contains(name, StringComparison.OrdinalIgnoreCase)) continue;
+                if (assigned.Contains(lvId) || !TitleMatchesChannel(title, name, _allChannelNames)) continue;
                 if (_officialChIds[channel] is { } chId &&
                     await IsOfficialStreamAsync(lvId, chId, ct))
                 {
@@ -189,6 +216,7 @@ public class NicovideoSearchService
                         startTime = TimeZoneInfo.ConvertTimeToUtc(jst, _broadcastTz);
                 }
                 results[channel] = new NicovideoSearchResult(lvId, startTime, IsReserved: true);
+                assigned.Add(lvId);
                 LogResultChange(channel, results[channel], title);
                 break;
             }
@@ -218,11 +246,10 @@ public class NicovideoSearchService
                 .DistinctBy(p => p.Item1)
                 .ToList();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            ct.ThrowIfCancellationRequested();
-            _logger.LogWarning(ex, "[SearchService] 検索ページ取得失敗 (status={Status})", status);
-            return [];
+            // 空の一覧を返すと「配信なし」と区別できないので、呼び出し元へ失敗を伝える
+            throw new InvalidOperationException($"検索ページを取得できませんでした (status={status})", ex);
         }
     }
 

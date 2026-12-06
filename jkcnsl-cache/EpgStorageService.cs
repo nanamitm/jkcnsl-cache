@@ -115,7 +115,10 @@ public sealed class EpgStorageService : BackgroundService
         {
             using var conn = OpenConnection(readOnly: true);
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT MIN(start_at), MAX(start_at) FROM epg_programs";
+            // 外部インポートだけで入った日付も範囲に含める
+            cmd.CommandText =
+                "SELECT MIN(start_at), MAX(start_at) FROM (" +
+                "SELECT start_at FROM epg_programs UNION ALL SELECT start_at FROM epg_import_programs)";
             using var reader = cmd.ExecuteReader();
             if (!reader.Read() || reader.IsDBNull(0)) return (null, null);
             return (
@@ -173,20 +176,19 @@ public sealed class EpgStorageService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var dir = Path.GetDirectoryName(Path.GetFullPath(_dbPath));
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
+        // 起動処理を止めないよう先に制御を返す（.NET 8 の BackgroundService は最初の await まで同期実行）。
+        // スキーマ作成は書き込み時に OpenConnection で行うので、ここでは古い行の削除だけを定期的に行う。
+        await Task.Yield();
 
-        using (var conn = OpenConnection())
-        {
-            InitSchema(conn);
-            CleanupOld(conn);
-        }
-
+        var first = true;
         while (!stoppingToken.IsCancellationRequested)
         {
-            try { await Task.Delay(TimeSpan.FromHours(1), stoppingToken); }
-            catch (OperationCanceledException) { break; }
+            if (!first)
+            {
+                try { await Task.Delay(TimeSpan.FromHours(1), stoppingToken); }
+                catch (OperationCanceledException) { break; }
+            }
+            first = false;
             try
             {
                 using var conn = OpenConnection();
@@ -199,18 +201,54 @@ public sealed class EpgStorageService : BackgroundService
         }
     }
 
+    // 外部インポート分（epg_import_programs）も同じ保存期間で消す
     private void CleanupOld(SqliteConnection conn)
     {
         var cutoff = DateTimeOffset.UtcNow.AddDays(-_retentionDays).ToUnixTimeSeconds();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "DELETE FROM epg_programs WHERE end_at < $cutoff";
-        cmd.Parameters.AddWithValue("$cutoff", cutoff);
-        var deleted = cmd.ExecuteNonQuery();
+        var deleted = 0;
+        foreach (var table in new[] { "epg_programs", "epg_import_programs" })
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"DELETE FROM {table} WHERE end_at < $cutoff";
+            cmd.Parameters.AddWithValue("$cutoff", cutoff);
+            deleted += cmd.ExecuteNonQuery();
+        }
         if (deleted > 0)
             _logger.LogInformation("[EpgStorage] 古いEPGを削除しました count={Count}", deleted);
     }
 
+    internal void CleanupOldForTest()
+    {
+        using var conn = OpenConnection();
+        CleanupOld(conn);
+    }
+
+    private readonly object _schemaLock = new();
+    private bool _schemaReady;
+
     private SqliteConnection OpenConnection(bool readOnly = false)
+    {
+        // 書き込み用に開くときに、初回だけディレクトリとスキーマを用意する
+        // （ExecuteAsync より先に ProgramInfoService が保存しに来ることがあるため）
+        if (!readOnly && !_schemaReady)
+        {
+            lock (_schemaLock)
+            {
+                if (!_schemaReady)
+                {
+                    var dir = Path.GetDirectoryName(Path.GetFullPath(_dbPath));
+                    if (!string.IsNullOrEmpty(dir))
+                        Directory.CreateDirectory(dir);
+                    using var init = OpenConnectionCore(readOnly: false);
+                    InitSchema(init);
+                    _schemaReady = true;
+                }
+            }
+        }
+        return OpenConnectionCore(readOnly);
+    }
+
+    private SqliteConnection OpenConnectionCore(bool readOnly)
     {
         var cs = new SqliteConnectionStringBuilder
         {

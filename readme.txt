@@ -187,15 +187,19 @@ LocalStream: "localstream:" と設定したチャンネルで使う内蔵コメ�
   切断します。DropStreakResetSeconds 秒間正常に送信できれば破棄連続数をリセットします。
   PostIntervalMilliseconds は1接続あたりの最小投稿間隔です。
 
-NhkProgramApi: NHK BSプレミアム4K（jk103）と NHK BS8K（jk104）の番組情報取得に使います。
+NhkProgramApi: NHK総合（jk1）・Eテレ（jk2）・NHK BS（jk102）・NHK BSプレミアム4K（jk103）・
+  NHK BS8K（jk104）の番組情報取得に使います。jk1 / jk2 は TVer の番組表のうち、NHK 番組APIで
+  取得できた時間帯を置き換えます。
   API_Key には NHK 番組APIで発行されたキーを設定します。未設定の場合、NHK 番組APIへの
-  アクセスは行わず、jk103 / jk104 の番組タイトルは表示されません。
+  アクセスは行わず、jk103 / jk104 の番組タイトルは表示されません（jk1 / jk2 は TVer のみ）。
   Area は地域コードです。東京の場合は "130" を指定します。
   UpdateIntervalSeconds は NHK 番組APIへの取得間隔です。省略時は 43200 秒（12時間）です。
   設定ミスによる過剰アクセスを防ぐため、3600 秒未満を指定しても最低 3600 秒として扱います。
   FailureRetrySeconds は取得失敗時の再試行間隔です。省略時は 1800 秒（30分）です。
-  一部サービスだけ取得に失敗した場合でも、同じ放送日の既存キャッシュがあれば保持します。
-  jk103 と jk104 を取得するため、1回の更新で NHK 番組APIを2回呼び出します。
+  取得状況はサービスごとに管理し、失敗したサービスだけを FailureRetrySeconds 後に取り直します
+  （失敗中も前回取得した番組表を使います）。
+  番組表 API で翌日も見られるよう、当日・翌日の2日分を取得します。5サービス×2日分のため、
+  1回の更新で NHK 番組APIを最大10回呼び出します（既定の12時間間隔なら1日あたり約20回）。
   APIキーを appsettings.json に保存したくない場合は、環境変数
   CacheServer__NhkProgramApi__API_Key でも設定できます。
   ローカル開発では Git 管理外の jkcnsl-cache/local/appsettings.json に保存することもできます。
@@ -391,8 +395,8 @@ stats としてまとめてプッシュします。同時接続数は全体で
 CacheServer:ChannelsStreamMaxConnections（省略時 2000）、クライアント IP ごとに
 CacheServer:ChannelsStreamMaxConnectionsPerClient（省略時 20）までで、超えた接続は 503 で断ります
 （0 以下で無制限）。番組タイトルは TVer EPG から取得したキャッシュを
-program フィールドとして返し、NHK BSプレミアム4K（jk103）と NHK BS8K（jk104）は
-NhkProgramApi:API_Key 設定時に NHK 番組APIから取得します。AT-X（jk333）は AT-X公式番組表、
+program フィールドとして返し、NHK 総合・Eテレ・BS・BSプレミアム4K・BS8K（jk1 / jk2 / jk102 /
+jk103 / jk104）は NhkProgramApi:API_Key 設定時に NHK 番組APIから取得します。AT-X（jk333）は AT-X公式番組表、
 放送大学ラジオ（jk531）は放送大学公式 番組情報取得APIから取得します。現在番組が変わったときは
 programs をプッシュします。
 詳細は doc/channels-stream-api.md を参照。
