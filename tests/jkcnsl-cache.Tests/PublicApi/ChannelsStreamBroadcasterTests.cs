@@ -84,4 +84,43 @@ public class ChannelsStreamBroadcasterTests
         Assert.Same(send, finished);
         Assert.True(ws.Aborted);
     }
+
+    [Fact]
+    public async Task AddWithInitial_SendsInitialBeforeBroadcasts_AndReturnsNullWhenStuck()
+    {
+        var broadcaster = Create();
+        var stuck = new UnresponsiveWebSocket();
+        var stuckId = await broadcaster.AddWithInitialAsync(stuck, new { type = "snapshot" }, CancellationToken.None);
+        Assert.Null(stuckId);
+        Assert.True(stuck.Aborted);
+
+        var recording = new RecordingWebSocket();
+        var id = await broadcaster.AddWithInitialAsync(recording, new { type = "snapshot" }, CancellationToken.None);
+        Assert.NotNull(id);
+        await broadcaster.BroadcastAsync(new { type = "stats" }, CancellationToken.None);
+
+        Assert.Equal(2, recording.SentMessages.Count);
+        Assert.Contains("\"snapshot\"", recording.SentMessages[0]);
+        Assert.Contains("\"stats\"", recording.SentMessages[1]);
+    }
+}
+
+internal sealed class RecordingWebSocket : WebSocket
+{
+    public List<string> SentMessages { get; } = new();
+    public override WebSocketCloseStatus? CloseStatus => null;
+    public override string? CloseStatusDescription => null;
+    public override WebSocketState State => WebSocketState.Open;
+    public override string? SubProtocol => null;
+    public override void Abort() { }
+    public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken ct) => Task.CompletedTask;
+    public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken ct) => Task.CompletedTask;
+    public override void Dispose() { }
+    public override Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken ct) =>
+        Task.FromException<WebSocketReceiveResult>(new NotSupportedException());
+    public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken ct)
+    {
+        SentMessages.Add(System.Text.Encoding.UTF8.GetString(buffer.Array!, buffer.Offset, buffer.Count));
+        return Task.CompletedTask;
+    }
 }

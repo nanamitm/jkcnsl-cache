@@ -177,6 +177,10 @@ internal static class StatusPage
             '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
           }[c]));
         }
+        function safeHref(u) {
+          const s = String(u ?? '');
+          return /^https?:\/\//i.test(s) ? esc(s) : '#';
+        }
         document.querySelectorAll('.tab-btn').forEach(btn => {
           btn.addEventListener('click', () => {
             document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
@@ -202,7 +206,7 @@ internal static class StatusPage
           if (t.startsWith('https://'))
             return `<a class="nico-link" href="${esc(t)}" target="_blank" rel="noreferrer">${esc(t.replace(/^https:\/\//, '').replace(/\/$/, ''))}</a>`;
           if (t.match(/^(?:lv|ch)\d+$/))
-            return `<a class="nico-link" href="https://live.nicovideo.jp/watch/${esc(t)}" target="_blank">${esc(t)}</a>`;
+            return `<a class="nico-link" href="https://live.nicovideo.jp/watch/${esc(t)}" target="_blank" rel="noreferrer">${esc(t)}</a>`;
           return esc(t);
         }
         function sourceHtml(source) {
@@ -420,7 +424,7 @@ internal static class StatusPage
           const err = t.error
             ? ` <span class="err">${esc(t.error)}${t.retryAt ? '（' + esc(fmtTime(t.retryAt)) + ' に再試行）' : ''}</span>`
             : '';
-          return `<span class="${cls}"><a href="${esc(t.url)}" target="_blank" rel="noreferrer">${esc(t.title)}</a>` +
+          return `<span class="${cls}"><a href="${safeHref(t.url)}" target="_blank" rel="noreferrer">${esc(t.title)}</a>` +
             ` <span class="meta">(${num(t.resCount)}) 取得 ${esc(fmtAgo(t.lastFetchAt))} / 新着 ${esc(fmtAgo(t.lastNewResAt))} / 配信対象 ${num(t.queued)}${esc(tag)}</span>${err}</span>`;
         }
         async function refreshNichan() {
@@ -489,7 +493,7 @@ internal static class StatusPage
             }).join('') : '<tr><td colspan="9" class="muted">まだアクセスしていません</td></tr>';
             const boards = data.boards ?? [];
             document.getElementById('nichan-boards').innerHTML = boards.length ? boards.map(b => `<tr>
-                <td><a href="${esc(b.board)}" target="_blank" rel="noreferrer">${esc(b.board)}</a></td>
+                <td><a href="${safeHref(b.board)}" target="_blank" rel="noreferrer">${esc(b.board)}</a></td>
                 <td class="n">${num(b.threads)}</td>
                 <td>${esc(fmtAgo(b.fetchedAt))}</td>
                 <td>${b.movedTo ? esc(b.movedTo) : '<span class="muted">-</span>'}</td>

@@ -29,6 +29,19 @@ public sealed class ChannelsStreamBroadcaster
         return id;
     }
 
+    // 初回メッセージ（snapshot 等）の送信が完了してからブロードキャスト対象へ登録する。
+    // 先に登録すると、snapshot より先に定期 stats や programs が届いてしまう競合が起きる。
+    public async Task<Guid?> AddWithInitialAsync(WebSocket ws, object initialPayload, CancellationToken ct)
+    {
+        var id = Guid.NewGuid();
+        var client = new StreamClient(ws);
+        var bytes = Serialize(initialPayload);
+        if (!await SendToClientAsync(id, client, bytes, ct))
+            return null;
+        _clients[id] = client;
+        return id;
+    }
+
     public void Remove(Guid id) => _clients.TryRemove(id, out _);
 
     public Task SendAsync(Guid id, object payload, CancellationToken ct)
@@ -58,12 +71,12 @@ public sealed class ChannelsStreamBroadcaster
         return Encoding.UTF8.GetBytes(json);
     }
 
-    private async Task SendToClientAsync(Guid id, StreamClient client, ReadOnlyMemory<byte> bytes, CancellationToken ct)
+    private async Task<bool> SendToClientAsync(Guid id, StreamClient client, ReadOnlyMemory<byte> bytes, CancellationToken ct)
     {
         if (client.WebSocket.State != WebSocketState.Open)
         {
             Remove(id);
-            return;
+            return false;
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -71,11 +84,13 @@ public sealed class ChannelsStreamBroadcaster
         try
         {
             await client.SendAsync(bytes, timeoutCts.Token);
+            return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // 呼び出し元のキャンセル（切断・アプリ終了）。タイムアウト扱いにせず、
             // 通常のクローズ処理（CloseAllAsync や接続ハンドラの finally）に任せる。
+            return false;
         }
         catch
         {
@@ -93,6 +108,7 @@ public sealed class ChannelsStreamBroadcaster
             {
                 client.WebSocket.Abort();
             }
+            return false;
         }
     }
 
