@@ -1,4 +1,5 @@
 #include "watchwsclient.h"
+#include "protocol.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -26,13 +27,8 @@ WatchWsClient::WatchWsClient(QObject *parent)
 
     m_reconnectTimer.setSingleShot(true);
     connect(&m_reconnectTimer, &QTimer::timeout, this, [this]() {
-        if (m_shouldConnect) {
-            QString wsUrl = m_baseUrl;
-            wsUrl.replace(QStringLiteral("https://"), QStringLiteral("wss://"));
-            wsUrl.replace(QStringLiteral("http://"),  QStringLiteral("ws://"));
-            wsUrl += QStringLiteral("/watch/") + m_channel;
-            m_ws.open(QUrl(wsUrl));
-        }
+        if (m_shouldConnect)
+            m_ws.open(QUrl(Protocol::webSocketUrl(m_baseUrl, QStringLiteral("/watch/") + m_channel)));
     });
 }
 
@@ -55,11 +51,7 @@ void WatchWsClient::connectTo(const QString &serverBaseUrl,
 
     emit channelChanged();
 
-    QString wsUrl = serverBaseUrl;
-    wsUrl.replace(QStringLiteral("https://"), QStringLiteral("wss://"));
-    wsUrl.replace(QStringLiteral("http://"),  QStringLiteral("ws://"));
-    wsUrl += QStringLiteral("/watch/") + channel;
-    m_ws.open(QUrl(wsUrl));
+    m_ws.open(QUrl(Protocol::webSocketUrl(serverBaseUrl, QStringLiteral("/watch/") + channel)));
 }
 
 void WatchWsClient::disconnectNow() {
@@ -83,11 +75,9 @@ void WatchWsClient::sendHandshake() {
     data[QStringLiteral("room")] = room;
     // サーバーはこの値をそのまま Cookie ヘッダーにしてニコニコへ送るので、
     // Web クライアントと同じく "user_session=<値>" の形にする
-    if (!m_userSession.isEmpty()) {
-        data[QStringLiteral("cookie")] = m_userSession.startsWith(QLatin1String("user_session="))
-            ? m_userSession
-            : QStringLiteral("user_session=") + m_userSession;
-    }
+    const QString cookie = Protocol::cookieForSession(m_userSession);
+    if (!cookie.isEmpty())
+        data[QStringLiteral("cookie")] = cookie;
 
     QJsonObject msg;
     msg[QStringLiteral("data")] = data;
@@ -125,7 +115,7 @@ void WatchWsClient::onTextMessage(const QString &message) {
 
     if (type == QLatin1String("seat")) {
         // 0 や負の値で keepSeat を送り続けないよう、Web クライアントと同じ 5〜300 秒に収める
-        const int interval = qBound(5, data[QStringLiteral("keepIntervalSec")].toInt(30), 300);
+        const int interval = Protocol::keepSeatIntervalSec(data);
         m_keepSeatTimer.start(interval * 1000);
 
     } else if (type == QLatin1String("room")) {
@@ -142,11 +132,7 @@ void WatchWsClient::onTextMessage(const QString &message) {
 
     } else if (type == QLatin1String("postCommentResult")) {
         // 投稿成功: コメント番号を返す（ローカル待避中のサーバーは data.no、上流は data.chat.no。無ければ 0）
-        const auto chat = data[QStringLiteral("chat")].toObject();
-        const int no = data.contains(QStringLiteral("no"))
-            ? data[QStringLiteral("no")].toInt()
-            : chat[QStringLiteral("no")].toInt();
-        emit postSuccess(no);
+        emit postSuccess(Protocol::postResultNo(data));
 
     } else if (type == QLatin1String("error")) {
         const QString code = data[QStringLiteral("code")].toString();
@@ -162,26 +148,8 @@ void WatchWsClient::postComment(const QString &text,
 {
     if (!m_connected || text.trimmed().isEmpty()) return;
 
-    QStringList mailParts;
-    if (anonymous)        mailParts << QStringLiteral("184");
-    if (!color.isEmpty()) mailParts << color;
-    if (!size.isEmpty())  mailParts << size;
-    if (!position.isEmpty()) mailParts << position;
-
-    QJsonObject postData;
-    postData[QStringLiteral("text")]        = text;
-    postData[QStringLiteral("vpos")]        = currentVpos();
-    postData[QStringLiteral("isAnonymous")] = anonymous;
-    if (!color.isEmpty())    postData[QStringLiteral("color")]    = color;
-    if (!size.isEmpty())     postData[QStringLiteral("size")]     = size;
-    if (!position.isEmpty()) postData[QStringLiteral("position")] = position;
-    if (!mailParts.isEmpty())
-        postData[QStringLiteral("mail")] = mailParts.join(QLatin1Char(' '));
-
-    QJsonObject msg;
-    msg[QStringLiteral("type")] = QStringLiteral("postComment");
-    msg[QStringLiteral("data")] = postData;
-
+    const QJsonObject msg =
+        Protocol::buildPostComment(text, anonymous, color, size, position, currentVpos());
     m_ws.sendTextMessage(QString::fromUtf8(
         QJsonDocument(msg).toJson(QJsonDocument::Compact)));
 }
@@ -196,5 +164,5 @@ void WatchWsClient::scheduleReconnect() {
     // errorOccurred と disconnected の両方から呼ばれるので、待っている間は二重に延ばさない
     if (m_reconnectTimer.isActive()) return;
     m_reconnectTimer.start(m_reconnectMs);
-    m_reconnectMs = qMin(m_reconnectMs * 2, 30'000);
+    m_reconnectMs = Protocol::nextReconnectDelayMs(m_reconnectMs);
 }

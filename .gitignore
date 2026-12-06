@@ -5,6 +5,8 @@ jkcnsl-cache/.vs/
 
 # Local secrets / machine-specific settings
 jkcnsl-cache/local/
+# Visual Studio の個人設定（起動プロファイルなど）
+*.user
 
 # Build outputs
 bin/

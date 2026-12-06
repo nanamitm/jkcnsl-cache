@@ -1,4 +1,5 @@
 #include "commentwsclient.h"
+#include "protocol.h"
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -26,11 +27,7 @@ CommentWsClient::CommentWsClient(QObject *parent)
 }
 
 void CommentWsClient::doConnect() {
-    QString wsUrl = m_baseUrl;
-    wsUrl.replace(QStringLiteral("https://"), QStringLiteral("wss://"));
-    wsUrl.replace(QStringLiteral("http://"),  QStringLiteral("ws://"));
-    wsUrl += QStringLiteral("/comment/") + m_channel;
-    QNetworkRequest req{QUrl(wsUrl)};
+    QNetworkRequest req{QUrl(Protocol::webSocketUrl(m_baseUrl, QStringLiteral("/comment/") + m_channel))};
     req.setRawHeader("Sec-WebSocket-Protocol", "msg.nicovideo.jp#json");
     m_ws.open(req);
 }
@@ -78,38 +75,14 @@ void CommentWsClient::onTextMessage(const QString &message) {
     }
     if (!obj.contains(QStringLiteral("chat"))) return;
 
-    const auto chat = obj[QStringLiteral("chat")].toObject();
-    QVariantMap map;
-    map[QStringLiteral("thread")]    = chat[QStringLiteral("thread")].toString();
-    map[QStringLiteral("no")]        = chat[QStringLiteral("no")].toInt();
-    map[QStringLiteral("vpos")]      = chat[QStringLiteral("vpos")].toInt();
-    map[QStringLiteral("date")]      = static_cast<qint64>(chat[QStringLiteral("date")].toDouble());
-    map[QStringLiteral("userId")]    = chat[QStringLiteral("user_id")].toString();
-    map[QStringLiteral("premium")]   = chat[QStringLiteral("premium")].toInt();
-    map[QStringLiteral("anonymity")] = chat[QStringLiteral("anonymity")].toInt();
-    map[QStringLiteral("content")]   = chat[QStringLiteral("content")].toString();
-    map[QStringLiteral("mail")]      = chat[QStringLiteral("mail")].toString();
-    emit chatReceived(map);
+    emit chatReceived(Protocol::chatToVariant(obj[QStringLiteral("chat")].toObject()));
 }
 
 // サーバーは接続時・スレの選び直し時に、その時点のスレ一覧をまるごと送ってくる。
 // 並びはサーバー側で番組に一致するスレ優先・新しいスレ優先に揃えてある
 void CommentWsClient::handleNichanThreads(const QJsonObject &message) {
-    QVariantList threads;
-    for (const auto &value : message[QStringLiteral("threads")].toArray()) {
-        const auto t = value.toObject();
-        // ブラウザーで開くので https の URL に限る（サーバーは 5ch の https URL を送る）
-        const QString url = t[QStringLiteral("url")].toString();
-        if (!url.startsWith(QLatin1String("https://"))) continue;
-        QVariantMap map;
-        map[QStringLiteral("id")]           = t[QStringLiteral("id")].toString();
-        map[QStringLiteral("title")]        = t[QStringLiteral("title")].toString();
-        map[QStringLiteral("url")]          = url;
-        map[QStringLiteral("programMatch")] = t[QStringLiteral("programMatch")].toBool();
-        map[QStringLiteral("finished")]     = t[QStringLiteral("finished")].toBool();
-        threads.append(map);
-    }
-    m_nichanThreads = threads;
+    // ブラウザーで開くので https の URL のスレに限る（サーバーは 5ch の https URL を送る）
+    m_nichanThreads = Protocol::nichanThreadsToVariant(message);
     emit nichanThreadsChanged();
 }
 
@@ -123,5 +96,5 @@ void CommentWsClient::scheduleReconnect() {
     // errorOccurred と disconnected の両方から呼ばれるので、待っている間は二重に延ばさない
     if (m_reconnectTimer.isActive()) return;
     m_reconnectTimer.start(m_reconnectMs);
-    m_reconnectMs = qMin(m_reconnectMs * 2, 30'000);
+    m_reconnectMs = Protocol::nextReconnectDelayMs(m_reconnectMs);
 }

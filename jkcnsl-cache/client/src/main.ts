@@ -12,6 +12,18 @@ import type {
   ScheduleDateRange,
 } from './types'
 import { CommentOverlay } from './overlay'
+import { POST_COLORS, POST_POSITIONS, POST_SIZES, parseCommandState, buildPostMail, compactPostMail, parsePostMail } from './postMail'
+import {
+  readStoredNumber,
+  readStoredStringArray,
+  channelsStreamRetryDelay,
+  OwnPostTracker,
+  isHttpsUrl,
+  formatJst,
+  formatCountdown,
+  addDays,
+  applyStreamState,
+} from './clientLogic'
 
 const LS_OPACITY = 'jkcnsl-overlay-opacity'
 const LS_THEME = 'jkcnsl-theme'
@@ -57,39 +69,24 @@ const LS_SCHEDULE_CHANNEL_FILTERS_SET = 'jkcnsl-schedule-channel-filters-set'
 const LS_SCHEDULE_CHANNEL_FILTERS_KNOWN = 'jkcnsl-schedule-channel-filters-known'
 const MIN_SCROLL_DURATION_MS = 2000
 const MAX_SCROLL_DURATION_MS = 12000
-// 保存値が壊れていても（手で書き換えた・古い形式など）起動を止めず、既定値に戻す
-function readStoredNumber(key: string, fallback: number, min: number, max: number) {
-  const raw = localStorage.getItem(key)
-  const value = raw === null || raw.trim() === '' ? fallback : Number(raw)
-  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
-}
 
-function readStoredStringArray(key: string): string[] {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(key) ?? '[]')
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
-  } catch {
-    return []
-  }
-}
-
-let savedOpacity      = readStoredNumber(LS_OPACITY, 1, 0, 1)
-let savedFontScale    = readStoredNumber(LS_FONT_SCALE, 1, 0.5, 2)
-let savedScrollDuration = readStoredNumber(LS_SCROLL_SPEED, MIN_SCROLL_DURATION_MS, MIN_SCROLL_DURATION_MS, MAX_SCROLL_DURATION_MS)
-let savedScrollRange = readStoredNumber(LS_SCROLL_RANGE, 0.7, 0.5, 1)
-let savedScrollLimit = readStoredNumber(LS_SCROLL_LIMIT, 320, 50, 400)
+let savedOpacity      = readStoredNumber(localStorage, LS_OPACITY, 1, 0, 1)
+let savedFontScale    = readStoredNumber(localStorage, LS_FONT_SCALE, 1, 0.5, 2)
+let savedScrollDuration = readStoredNumber(localStorage, LS_SCROLL_SPEED, MIN_SCROLL_DURATION_MS, MIN_SCROLL_DURATION_MS, MAX_SCROLL_DURATION_MS)
+let savedScrollRange = readStoredNumber(localStorage, LS_SCROLL_RANGE, 0.7, 0.5, 1)
+let savedScrollLimit = readStoredNumber(localStorage, LS_SCROLL_LIMIT, 320, 50, 400)
 let savedTheme = localStorage.getItem(LS_THEME) ?? 'navy'
 if (savedTheme === 'pastel') savedTheme = 'white'
 if (!THEME_VALUES.has(savedTheme)) savedTheme = 'navy'
 document.documentElement.dataset.theme = savedTheme
 let sidebarSearchText = localStorage.getItem(LS_SIDEBAR_SEARCH) ?? ''
 let channelProgramGenreColor = localStorage.getItem(LS_CHANNEL_PROGRAM_GENRE_COLOR) === '1'
-const sidebarChannelFilters = new Set<string>(readStoredStringArray(LS_SIDEBAR_CHANNEL_FILTERS))
+const sidebarChannelFilters = new Set<string>(readStoredStringArray(localStorage, LS_SIDEBAR_CHANNEL_FILTERS))
 let sidebarChannelFiltersInitialized = localStorage.getItem(LS_SIDEBAR_CHANNEL_FILTERS_SET) === '1'
-const scheduleGenreFilters = new Set<string>(readStoredStringArray(LS_SCHEDULE_GENRE_FILTERS))
-const scheduleChannelFilters = new Set<string>(readStoredStringArray(LS_SCHEDULE_CHANNEL_FILTERS))
+const scheduleGenreFilters = new Set<string>(readStoredStringArray(localStorage, LS_SCHEDULE_GENRE_FILTERS))
+const scheduleChannelFilters = new Set<string>(readStoredStringArray(localStorage, LS_SCHEDULE_CHANNEL_FILTERS))
 let scheduleChannelFiltersInitialized = localStorage.getItem(LS_SCHEDULE_CHANNEL_FILTERS_SET) === '1'
-const scheduleKnownChannels = new Set<string>(readStoredStringArray(LS_SCHEDULE_CHANNEL_FILTERS_KNOWN))
+const scheduleKnownChannels = new Set<string>(readStoredStringArray(localStorage, LS_SCHEDULE_CHANNEL_FILTERS_KNOWN))
 let scheduleChannelSearchText = ''
 let scheduleDrag: {
   active: boolean
@@ -116,49 +113,9 @@ let manualDisconnected = false
 let connectionEpoch = 0
 let watchWs: WebSocket | null = null
 let watchKeepSeatTimer: number | null = null
-// text → 投稿時刻(ms)。コメントが届いた時点で照合し自分のものか判定
-// 自分の投稿を、届いたコメントの中から見分けるための記録（送信順）。
-// 投稿結果にコメント番号（no）が付けば番号で照合し、付かなければ（ニコ生の上流など）本文で照合する。
-// 失敗した投稿や時間切れのものは捨て、他人の同じ本文を自分の投稿と取り違えないようにする
-interface PendingOwnPost {
-  text: string
-  sentAt: number
-  resultReceived: boolean
-  matched: boolean
-  no?: number
-}
-const OWN_POST_MATCH_WINDOW_MS = 15000
-let pendingOwnPosts: PendingOwnPost[] = []
+// 自分の投稿を、届いたコメントの中から見分けるための記録（clientLogic.ts の OwnPostTracker）
+const ownPosts = new OwnPostTracker()
 
-function prunePendingOwnPosts(now: number) {
-  pendingOwnPosts = pendingOwnPosts.filter(post =>
-    !(post.matched && post.resultReceived) && now - post.sentAt < OWN_POST_MATCH_WINDOW_MS)
-}
-
-// 投稿結果（postCommentResult / error）は送信順に返るので、まだ結果の来ていない一番古い投稿に当てる
-function applyOwnPostResult(ok: boolean, no: unknown) {
-  const post = pendingOwnPosts.find(p => !p.resultReceived)
-  if (!post) return
-  if (!ok) {
-    pendingOwnPosts = pendingOwnPosts.filter(p => p !== post)
-    return
-  }
-  post.resultReceived = true
-  if (typeof no === 'number' && Number.isInteger(no)) post.no = no
-  prunePendingOwnPosts(Date.now())
-}
-
-function takeOwnPostMatch(chat: Chat) {
-  const now = Date.now()
-  prunePendingOwnPosts(now)
-  let post = pendingOwnPosts.find(p => !p.matched && p.no !== undefined && p.no === chat.no)
-  // 番号の分からない投稿だけ本文で照合する（番号の分かっている投稿は番号が一致したときだけ）
-  post ??= pendingOwnPosts.find(p => !p.matched && p.no === undefined && p.text === chat.content)
-  if (!post) return false
-  post.matched = true
-  prunePendingOwnPosts(now)
-  return true
-}
 let vposBaseTime: number | null = null
 const LS_COOKIE    = 'jkcnsl-user-cookie'
 const LS_MFA_TOKEN = 'jkcnsl-mfa-token'
@@ -170,8 +127,8 @@ let mfaTrustedToken = localStorage.getItem(LS_MFA_TOKEN) ?? ''
 let savedLoginEmail = localStorage.getItem(LS_LOGIN_EMAIL) ?? ''
 let savedPostMail   = localStorage.getItem(LS_POST_MAIL) ?? DEFAULT_POST_MAIL
 
-const ngSet = new Set<string>(readStoredStringArray(LS_NG))
-const collapsedChannels = new Set<string>(readStoredStringArray(LS_COLLAPSED_CHANNELS))
+const ngSet = new Set<string>(readStoredStringArray(localStorage, LS_NG))
+const collapsedChannels = new Set<string>(readStoredStringArray(localStorage, LS_COLLAPSED_CHANNELS))
 const GENRES = [
   { code: '0x0', name: 'ニュース／報道' },
   { code: '0x1', name: 'スポーツ' },
@@ -852,7 +809,7 @@ function doLogout() {
   watchWs = null
   clearWatchKeepSeatTimer()
   vposBaseTime = null
-  pendingOwnPosts = []
+  ownPosts.clear()
   cookieStatus.textContent = 'ログアウトしました'
   cookieStatus.className = 'cookie-none'
   loginBtn.textContent = 'ログイン'
@@ -988,11 +945,6 @@ function mergeStatusChannels(nextChannels: ChannelInfo[]) {
 let channelsStreamFailures = 0
 let channelsStreamRetryTimer: number | null = null
 
-function channelsStreamRetryDelay(failures: number) {
-  const base = Math.min(60000, 5000 * 2 ** Math.max(0, failures - 1))
-  return base * (0.5 + Math.random() * 0.5) + 1000
-}
-
 function connectChannelsStream() {
   if (channelsStreamRetryTimer !== null) {
     clearTimeout(channelsStreamRetryTimer)
@@ -1071,31 +1023,7 @@ function applyChannelStats(stats: Array<{ video: string; force: number; viewers:
 }
 
 function applyStreamStateToChannel(channel: ChannelInfo): ChannelInfo {
-  const stat = streamStats.get(channel.video)
-  const program = streamPrograms.has(channel.video)
-    ? streamPrograms.get(channel.video) ?? null
-    : channel.program ?? null
-
-  if (!stat) return { ...channel, program }
-
-  const sources = channel.sources.map(source => ({ ...source }))
-  const configuredSources = sources.filter(source => source.configured)
-  if (configuredSources.length === 1) {
-    configuredSources[0].force = stat.force
-    configuredSources[0].viewers = stat.viewers
-    configuredSources[0].totalComments = stat.comments
-    configuredSources[0].lastResNo = stat.lastResNo
-  }
-
-  return {
-    ...channel,
-    force: stat.force,
-    viewers: stat.viewers,
-    totalComments: stat.comments,
-    lastResNo: stat.lastResNo,
-    program,
-    sources,
-  }
+  return applyStreamState(channel, streamStats.get(channel.video), streamPrograms)
 }
 
 function applyChannelPrograms(programs: Array<{ video: string; program: ProgramInfo | null }>) {
@@ -1405,12 +1333,6 @@ async function fetchSchedule(date?: string) {
   }
 }
 
-function addDays(dateStr: string, days: number): string {
-  const d = new Date(dateStr + 'T12:00:00')
-  d.setDate(d.getDate() + days)
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
-
 function updateScheduleDateNav() {
   const currentDate = schedule?.date ?? currentBroadcastDateString()
   scheduleDateInput.value = currentDate
@@ -1687,7 +1609,7 @@ function appendNichanTarget(target: HTMLElement, source: ChannelSource, prefixSp
   if (!source.running) return
   if (prefixSpace) target.append(' ')
   const firstThread = source.statusText?.split(' / ')[0] ?? ''
-  if (source.status === 'running' && source.currentTarget && /^https:\/\//.test(source.currentTarget)) {
+  if (source.status === 'running' && isHttpsUrl(source.currentTarget)) {
     const link = document.createElement('a')
     link.href = source.currentTarget
     link.target = '_blank'
@@ -1806,7 +1728,7 @@ function selectChannel(video: string) {
   watchWs = null
   clearWatchKeepSeatTimer()
   vposBaseTime = null
-  pendingOwnPosts = []
+  ownPosts.clear()
   overlay?.dispose()
   overlayArea.innerHTML = ''
   overlay = new CommentOverlay(overlayArea)
@@ -1879,7 +1801,7 @@ function connectWatchWs(video: string) {
   watchWs = null
   clearWatchKeepSeatTimer()
   vposBaseTime = null
-  pendingOwnPosts = []
+  ownPosts.clear()
   const accountlessPost = isSelectedAccountlessPostSource()
   if (!selectedChannel || (!userCookie && !accountlessPost)) return
   const source = findSourceByKey(video)
@@ -1901,11 +1823,11 @@ function connectWatchWs(video: string) {
       if (obj.type === 'room' && obj.data?.vposBaseTime)
         vposBaseTime = new Date(obj.data.vposBaseTime).getTime()
       if (obj.type === 'postCommentResult') {
-        applyOwnPostResult(obj.data?.status === undefined || obj.data?.status === 'ok', obj.data?.no)
+        ownPosts.applyResult(obj.data?.status === undefined || obj.data?.status === 'ok', obj.data?.no, Date.now())
         setStatus('投稿完了')
       }
       if (obj.type === 'error') {
-        applyOwnPostResult(false, undefined)
+        ownPosts.applyResult(false, undefined, Date.now())
         setStatus('投稿失敗: ' + (obj.data?.code ?? '不明'))
       }
     } catch { /* ignore */ }
@@ -1928,7 +1850,7 @@ function disconnectSelectedChannel() {
   ws = null
   watchWs = null
   vposBaseTime = null
-  pendingOwnPosts = []
+  ownPosts.clear()
   wsState = 'disconnected'
   updateStageInfo()
   updateConnectionAction()
@@ -1948,7 +1870,7 @@ function reconnectSelectedChannel() {
   watchWs = null
   clearWatchKeepSeatTimer()
   vposBaseTime = null
-  pendingOwnPosts = []
+  ownPosts.clear()
   wsState = 'connecting'
   updateStageInfo()
   updateConnectionAction()
@@ -1978,7 +1900,7 @@ function startWatchKeepSeat(keepIntervalSec: unknown) {
 function handleChat(chat: Chat) {
   if (ngSet.has(chat.user_id)) return
   if (chat.nichan_thread && nichanHiddenThreads.has(chat.nichan_thread)) return
-  const isOwn = takeOwnPostMatch(chat)
+  const isOwn = ownPosts.takeMatch(chat, Date.now())
   overlay?.add(chat, isOwn)
   if (COMMENT_LOG_ENABLED)
     enqueueCommentLog(chat)
@@ -2090,7 +2012,7 @@ function renderNichanThreads() {
     title.textContent = thread.title
     label.append(title)
     // サーバーが組み立てた 5ch の URL だが、javascript: などが入っても開けないよう https に限る
-    if (/^https:\/\//.test(thread.url)) {
+    if (isHttpsUrl(thread.url)) {
       const link = document.createElement('a')
       link.className = 'nichan-thread-link'
       link.href = thread.url
@@ -2127,77 +2049,6 @@ function toWebSocketUrl(pathOrUrl: string) {
 function calcVpos(): number {
   if (!vposBaseTime) return 0
   return Math.max(0, Math.round((Date.now() - vposBaseTime) / 10))
-}
-
-const POST_COLORS = [
-  { command: 'white', label: '白', swatch: '#f5f5f5' },
-  { command: 'red', label: '赤', swatch: '#f44336' },
-  { command: 'pink', label: '桃', swatch: '#ff80ab' },
-  { command: 'orange', label: '橙', swatch: '#ff9800' },
-  { command: 'yellow', label: '黄', swatch: '#ffeb3b' },
-  { command: 'green', label: '緑', swatch: '#4caf50' },
-  { command: 'cyan', label: '水', swatch: '#00bcd4' },
-  { command: 'blue', label: '青', swatch: '#2196f3' },
-  { command: 'purple', label: '紫', swatch: '#9c27b0' },
-  { command: 'black', label: '黒', swatch: '#111' },
-  { command: 'niconicowhite', label: 'ニ白', swatch: '#fff' },
-  { command: 'maroon', label: '濃赤', swatch: '#800000' },
-  { command: 'darkblue', label: '濃青', swatch: '#0b2d7a' },
-  { command: 'olive', label: 'オリーブ', swatch: '#808000' },
-  { command: 'teal', label: '青緑', swatch: '#008080' },
-  { command: 'navy', label: '紺', swatch: '#001f54' },
-]
-const POST_POSITIONS = [
-  { command: 'naka', label: 'なし' },
-  { command: 'ue', label: '上' },
-  { command: 'shita', label: '下' },
-]
-const POST_SIZES = [
-  { command: 'medium', label: '中' },
-  { command: 'small', label: '小' },
-  { command: 'big', label: '大' },
-]
-const POST_COLOR_COMMANDS = new Set(POST_COLORS.map(c => c.command))
-const POST_POSITION_COMMANDS = new Set(POST_POSITIONS.map(c => c.command))
-const POST_SIZE_COMMANDS = new Set(POST_SIZES.map(c => c.command))
-const POST_KNOWN_COMMANDS = new Set([
-  ...POST_COLOR_COMMANDS,
-  ...POST_POSITION_COMMANDS,
-  ...POST_SIZE_COMMANDS,
-  'defont',
-])
-
-function parseCommandState(mail: string) {
-  let color = 'white'
-  let position = 'naka'
-  let size = 'medium'
-  let font = 'defont'
-  const extras: string[] = []
-  for (const raw of mail.toLowerCase().split(/\s+/).filter(Boolean)) {
-    if (raw.startsWith('#') && /^#[0-9a-f]{6}$/.test(raw)) { color = raw; continue }
-    if (POST_COLOR_COMMANDS.has(raw)) { color = raw; continue }
-    if (POST_POSITION_COMMANDS.has(raw)) { position = raw; continue }
-    if (POST_SIZE_COMMANDS.has(raw)) { size = raw; continue }
-    if (raw === 'defont') { font = raw; continue }
-    if (!POST_KNOWN_COMMANDS.has(raw)) extras.push(raw)
-  }
-  return { color, position, size, font, extras }
-}
-
-function buildPostMail(command: { color: string; position: string; size: string; font: string; extras: string[] }) {
-  return [
-    command.color === 'white' ? '' : command.color,
-    command.position === 'naka' ? '' : command.position,
-    command.size === 'medium' ? '' : command.size,
-    command.font === 'defont' ? '' : command.font,
-    ...command.extras,
-  ]
-    .filter(Boolean)
-    .join(' ')
-}
-
-function compactPostMail(mail: string) {
-  return buildPostMail(parseCommandState(mail))
 }
 
 function setCommandPart(kind: 'color' | 'position' | 'size', value: string) {
@@ -2293,17 +2144,6 @@ function buildCommandPalette() {
   updateCommandPaletteActive()
 }
 
-function parsePostMail(mail: string) {
-  let color = 'white', size = 'medium', position = 'naka'
-  for (const p of mail.toLowerCase().split(/\s+/).filter(Boolean)) {
-    if (p.startsWith('#') && /^#[0-9a-f]{6}$/.test(p)) { color = p; continue }
-    if (POST_COLOR_COMMANDS.has(p)) { color = p; continue }
-    if (p === 'big' || p === 'small') { size = p; continue }
-    if (p === 'ue' || p === 'shita')  { position = p; continue }
-  }
-  return { color, size, position }
-}
-
 function postComment() {
   if (!watchWs || watchWs.readyState !== WebSocket.OPEN) {
     setStatus('投稿失敗: 視聴セッション未接続'); return
@@ -2311,7 +2151,7 @@ function postComment() {
   const text = postText.value.trim()
   if (!text) return
   // 送信前に登録（コメントが投稿結果より先に届くことがある）
-  pendingOwnPosts.push({ text, sentAt: Date.now(), resultReceived: false, matched: false })
+  ownPosts.record(text, Date.now())
   const m = parsePostMail(postMail.value)
   const isAnon = postAnonBtn.classList.contains('anon-on')
   const data: {
@@ -2360,25 +2200,6 @@ savePostMail()
 buildCommandPalette()
 
 // ─── Stage info ──────────────────────────────────────────────────────────────
-function formatJst(utcStr: string | null): string {
-  if (!utcStr) return '時刻不明'
-  const d = new Date(new Date(utcStr).getTime() + 9 * 3600000)
-  const mm = String(d.getUTCMonth() + 1).padStart(2, '0')
-  const dd = String(d.getUTCDate()).padStart(2, '0')
-  const hh = String(d.getUTCHours()).padStart(2, '0')
-  const mn = String(d.getUTCMinutes()).padStart(2, '0')
-  return `${mm}/${dd} ${hh}:${mn}`
-}
-
-function formatCountdown(ms: number): string {
-  if (ms <= 0) return '間もなく開始'
-  const h = Math.floor(ms / 3600000)
-  const m = Math.floor((ms % 3600000) / 60000)
-  const s = Math.floor((ms % 60000) / 1000)
-  if (h > 0) return `あと${h}時間${m}分`
-  if (m > 0) return `あと${m}分${s}秒`
-  return `あと${s}秒`
-}
 
 function findSelectedSource() {
   if (!selectedChannel) return null
