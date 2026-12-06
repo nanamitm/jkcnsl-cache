@@ -1,14 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>jkcnsl_cache</RootNamespace>
+    <!-- Web クライアント（ビルド結果は wwwroot/ に出る）と Qt クライアントのソース・ビルド成果物は
+         サーバーの一部ではない。local/ は開発者ごとの設定と DB。除かないと *.json などが Content として publish 出力に入ってしまう -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);client\**;android\**;local\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.34" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
     <PackageReference Include="protobuf-net" Version="3.4.51" />
   </ItemGroup>
 

@@ -176,7 +176,7 @@ public sealed class EpgStorageService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        // 起動処理を止めないよう先に制御を返す（.NET 8 の BackgroundService は最初の await まで同期実行）。
+        // 起動処理を止めないよう先に制御を返す（.NET 9 以前の BackgroundService は最初の await まで同期実行していた）。
         // スキーマ作成は書き込み時に OpenConnection で行うので、ここでは古い行の削除だけを定期的に行う。
         await Task.Yield();
 

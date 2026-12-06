@@ -54,7 +54,7 @@ HMR（ホットリロード）が有効なため、フロントエンドのソ�
 
 ■ビルド方法（Ubuntu 24.04 の例）
 > curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo bash -
-> sudo apt install dotnet-sdk-8.0 nodejs
+> sudo apt install dotnet-sdk-10.0 nodejs
 > cd jkcnsl-cache/client && npm ci && npm run build && cd ..
 > dotnet publish jkcnsl-cache/jkcnsl-cache.csproj -c Release -r linux-x64 \
 >     --self-contained true /p:PublishSingleFile=true

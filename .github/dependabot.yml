@@ -29,7 +29,7 @@ updates:
       nuget:
         update-types: [minor, patch]
     ignore:
-      # サーバーとテストは .NET 8 向け。Microsoft.* の新しいメジャー版は新しい .NET を前提にすることが
+      # サーバーとテストは .NET 10 向け。Microsoft.* の新しいメジャー版は新しい .NET を前提にすることが
       # 多いので、.NET 自体を上げるときにまとめて上げる
       - dependency-name: "Microsoft.*"
         update-types: [version-update:semver-major]
