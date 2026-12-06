@@ -69,10 +69,13 @@ public sealed class NichanHttpClient : IDisposable
         UseCookies = false,
     };
 
-    public DateTimeOffset? GetBlockedUntil(string host) =>
-        _hosts.TryGetValue(host, out var state) && state.BlockedUntil > DateTimeOffset.UtcNow
-            ? state.BlockedUntil
-            : null;
+    public DateTimeOffset? GetBlockedUntil(string host)
+    {
+        if (!_hosts.TryGetValue(host, out var state))
+            return null;
+        var until = state.BlockedUntil;
+        return until > DateTimeOffset.UtcNow ? until : null;
+    }
 
     // 呼び出し側でレスポンスを Dispose すること。
     // リダイレクトは 1 回ずつここを通してたどる（どのホストへの要求にも間隔の制限と停止の確認がかかる）。
@@ -81,25 +84,38 @@ public sealed class NichanHttpClient : IDisposable
     {
         var originalHost = request.RequestUri!.Host;
         var current = request;
-        for (var redirects = 0; ; redirects++)
+        List<HttpRequestMessage>? clones = null;
+        try
         {
-            var response = await SendOnceAsync(current, ct);
-            if (!IsRedirect(response.StatusCode))
-                return response;
+            for (var redirects = 0; ; redirects++)
+            {
+                var response = await SendOnceAsync(current, ct);
+                if (!IsRedirect(response.StatusCode))
+                    return response;
 
-            var location = response.Headers.Location;
-            response.Dispose();
-            if (location == null)
-                throw new NichanException($"リダイレクト先がありません: {current.RequestUri}");
-            if (redirects >= MaxRedirects)
-                throw new NichanException($"リダイレクトが多すぎます: {request.RequestUri}");
-            var target = location.IsAbsoluteUri ? location : new Uri(current.RequestUri!, location);
-            if (target.Scheme != Uri.UriSchemeHttp && target.Scheme != Uri.UriSchemeHttps)
-                throw new NichanException($"リダイレクト先が http(s) ではありません: {target}");
-            if (!NichanThreadAddress.Is5chHost(target.Host) &&
-                !target.Host.Equals(originalHost, StringComparison.OrdinalIgnoreCase))
-                throw new NichanException($"5ch 以外へのリダイレクトはたどりません: {target}");
-            current = CloneForRedirect(current, target);
+                var location = response.Headers.Location;
+                response.Dispose();
+                if (location == null)
+                    throw new NichanException($"リダイレクト先がありません: {current.RequestUri}");
+                if (redirects >= MaxRedirects)
+                    throw new NichanException($"リダイレクトが多すぎます: {request.RequestUri}");
+                var target = location.IsAbsoluteUri ? location : new Uri(current.RequestUri!, location);
+                if (target.Scheme != Uri.UriSchemeHttp && target.Scheme != Uri.UriSchemeHttps)
+                    throw new NichanException($"リダイレクト先が http(s) ではありません: {target}");
+                if (!NichanThreadAddress.Is5chHost(target.Host) &&
+                    !target.Host.Equals(originalHost, StringComparison.OrdinalIgnoreCase))
+                    throw new NichanException($"5ch 以外へのリダイレクトはたどりません: {target}");
+                current = CloneForRedirect(current, target);
+                (clones ??= []).Add(current);
+            }
+        }
+        finally
+        {
+            if (clones != null)
+            {
+                foreach (var clone in clones)
+                    clone.Dispose();
+            }
         }
     }
 
@@ -191,12 +207,26 @@ public sealed class NichanHttpClient : IDisposable
         }
     }
 
-    public void Dispose() => _client.Dispose();
+    public void Dispose()
+    {
+        _client.Dispose();
+        _concurrency.Dispose();
+    }
 
     private sealed class HostState
     {
         public readonly SemaphoreSlim Gate = new(1, 1);
         public DateTimeOffset LastRequest = DateTimeOffset.MinValue;
-        public DateTimeOffset BlockedUntil = DateTimeOffset.MinValue;
+        private long _blockedUntilTicks;
+
+        public DateTimeOffset BlockedUntil
+        {
+            get
+            {
+                var ticks = Interlocked.Read(ref _blockedUntilTicks);
+                return ticks == 0 ? DateTimeOffset.MinValue : new DateTimeOffset(ticks, TimeSpan.Zero);
+            }
+            set => Interlocked.Exchange(ref _blockedUntilTicks, value.UtcTicks);
+        }
     }
 }

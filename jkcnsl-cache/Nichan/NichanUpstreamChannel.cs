@@ -455,7 +455,7 @@ public sealed class NichanUpstreamChannel : UpstreamChannelBase
     {
         var baseTicks = Interlocked.Read(ref _startedAtTicks);
         var vpos = baseTicks == 0 ? 0
-            : Math.Max(0, (int)((now.UtcTicks - baseTicks) / TimeSpan.TicksPerMillisecond / 10));
+            : (int)Math.Clamp((now.UtcTicks - baseTicks) / TimeSpan.TicksPerMillisecond / 10, 0, int.MaxValue);
         using var ms = new MemoryStream();
         using (var writer = new Utf8JsonWriter(ms))
         {
