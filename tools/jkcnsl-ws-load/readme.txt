@@ -22,8 +22,9 @@ VPS で Go を入れたくない場合は、別環境でビルドした Linux �
 ■ビルド
 
 > cd tools/jkcnsl-ws-load
-> go mod tidy
 > go build -o jkcnsl-ws-load
+
+依存ライブラリのハッシュ（go.sum）はリポジトリに含めているので、go mod tidy は不要です。
 
 開発中はビルドせずに以下でも実行できます。
 

@@ -1,19 +1,29 @@
 #!/bin/bash
-# jkcnsl-cache セットアップスクリプト
+# jkcnsl-cache セットアップスクリプト（Ubuntu 24.04 向け・root で実行）
 #
 # 使用方法:
 #   ws モード（LAN 向け・nginx 不要）:
-#     ./setup.sh --mode ws [--port 5000] [--status-port 5001]
+#     sudo ./setup.sh --mode ws [--port 5000] [--status-port 5001]
 #
 #   wss モード（インターネット公開・nginx + Let's Encrypt）:
-#     ./setup.sh --mode wss --domain your-domain.example.com [--email admin@example.com] [--status-port 5001]
+#     sudo ./setup.sh --mode wss --domain your-domain.example.com [--email admin@example.com] [--port 5000] [--status-port 5001]
 #
 # このスクリプトは jkcnsl-cache.csproj と同じフォルダ、または
 # プロジェクトルート直下の deploy/ フォルダから実行できます。
+#
+# 何度実行しても構いません。2回目以降は
+#   - appsettings.json は上書きせず、BindAddress / MainPort / StatusPort / PublicBaseUrl だけを書き換えます
+#   - local/（DB・ローカル設定）はそのまま残します
+#   - 証明書が既にあれば取り直しません
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [[ $EUID -ne 0 ]]; then
+    echo "エラー: root で実行してください（sudo ./setup.sh ...）" >&2
+    exit 1
+fi
 
 # --- .csproj の場所を自動検出 ---
 if [ -f "$SCRIPT_DIR/jkcnsl-cache.csproj" ]; then
@@ -21,7 +31,7 @@ if [ -f "$SCRIPT_DIR/jkcnsl-cache.csproj" ]; then
 elif [ -f "$SCRIPT_DIR/../jkcnsl-cache/jkcnsl-cache.csproj" ]; then
     PROJECT_CSPROJ="$SCRIPT_DIR/../jkcnsl-cache/jkcnsl-cache.csproj"
 else
-    echo "エラー: jkcnsl-cache.csproj が見つかりません"
+    echo "エラー: jkcnsl-cache.csproj が見つかりません" >&2
     exit 1
 fi
 
@@ -33,7 +43,7 @@ elif [ -f "$SCRIPT_DIR/deploy/jkcnsl-cache.service" ]; then
 elif [ -f "$SCRIPT_DIR/../deploy/jkcnsl-cache.service" ]; then
     DEPLOY_DIR="$SCRIPT_DIR/../deploy"
 else
-    echo "エラー: jkcnsl-cache.service が見つかりません"
+    echo "エラー: jkcnsl-cache.service が見つかりません" >&2
     exit 1
 fi
 
@@ -43,39 +53,68 @@ EMAIL="admin@example.com"
 PORT="5000"
 STATUS_PORT="5001"
 APP_DIR="/opt/jkcnsl-cache"
+ACME_ROOT="/var/www/jkcnsl-acme"
+SERVICE_USER="jkcnsl"
+
+usage() {
+    sed -n '4,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
 
 # --- 引数パース ---
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --mode)        MODE="$2";        shift 2 ;;
-        --domain)      DOMAIN="$2";      shift 2 ;;
-        --email)       EMAIL="$2";       shift 2 ;;
-        --port)        PORT="$2";        shift 2 ;;
-        --status-port) STATUS_PORT="$2"; shift 2 ;;
-        *) echo "不明なオプション: $1"; exit 1 ;;
+        --mode|--domain|--email|--port|--status-port)
+            if [[ $# -lt 2 || "$2" == --* ]]; then
+                echo "エラー: $1 には値が必要です" >&2
+                usage >&2
+                exit 1
+            fi
+            case "$1" in
+                --mode)        MODE="$2" ;;
+                --domain)      DOMAIN="$2" ;;
+                --email)       EMAIL="$2" ;;
+                --port)        PORT="$2" ;;
+                --status-port) STATUS_PORT="$2" ;;
+            esac
+            shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "不明なオプション: $1" >&2; usage >&2; exit 1 ;;
     esac
 done
 
-if [[ -z "$MODE" ]]; then
-    echo "エラー: --mode ws または --mode wss を指定してください"
+if [[ "$MODE" != "ws" && "$MODE" != "wss" ]]; then
+    echo "エラー: --mode ws または --mode wss を指定してください" >&2
     exit 1
 fi
 if [[ "$MODE" == "wss" && -z "$DOMAIN" ]]; then
-    echo "エラー: wss モードでは --domain が必要です"
+    echo "エラー: wss モードでは --domain が必要です" >&2
     exit 1
 fi
-if [[ "$MODE" != "ws" && "$MODE" != "wss" ]]; then
-    echo "エラー: --mode は ws または wss を指定してください"
+# sed の置換文字列やファイル名に使うので、ドメインとメールアドレスは使える文字を絞る
+if [[ -n "$DOMAIN" && ! "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+    echo "エラー: --domain の形式が正しくありません: $DOMAIN" >&2
     exit 1
 fi
+if [[ ! "$EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]]; then
+    echo "エラー: --email の形式が正しくありません: $EMAIL" >&2
+    exit 1
+fi
+for p in "$PORT" "$STATUS_PORT"; do
+    if [[ ! "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+        echo "エラー: ポート番号が正しくありません: $p" >&2
+        exit 1
+    fi
+done
 if [[ "$MODE" == "wss" && ! -f "$DEPLOY_DIR/nginx.conf" ]]; then
-    echo "エラー: nginx.conf が見つかりません ($DEPLOY_DIR)"
+    echo "エラー: nginx.conf が見つかりません ($DEPLOY_DIR)" >&2
     exit 1
 fi
 
 echo "モード: $MODE"
 echo "プロジェクト: $PROJECT_CSPROJ"
 echo "deploy ディレクトリ: $DEPLOY_DIR"
+
+export DEBIAN_FRONTEND=noninteractive
 
 install_dotnet_sdk() {
     if command -v dotnet &>/dev/null && dotnet --list-sdks 2>/dev/null | grep -q '^8\.'; then
@@ -84,16 +123,18 @@ install_dotnet_sdk() {
     fi
 
     echo ".NET SDK 8.0 を APT からインストールします"
-    if apt install -y dotnet-sdk-8.0; then
+    if apt-get install -y dotnet-sdk-8.0; then
         return
     fi
 
     echo "APT で dotnet-sdk-8.0 が見つからないため dotnet-install.sh にフォールバックします"
-    apt install -y ca-certificates curl
-    curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
-    chmod +x /tmp/dotnet-install.sh
+    apt-get install -y ca-certificates curl
+    local installer
+    installer="$(mktemp)"
+    curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$installer"
     mkdir -p /opt/dotnet
-    /tmp/dotnet-install.sh --channel 8.0 --install-dir /opt/dotnet
+    bash "$installer" --channel 8.0 --install-dir /opt/dotnet
+    rm -f "$installer"
     ln -sf /opt/dotnet/dotnet /usr/local/bin/dotnet
     export DOTNET_ROOT=/opt/dotnet
     export PATH="/opt/dotnet:$PATH"
@@ -101,46 +142,68 @@ install_dotnet_sdk() {
 }
 
 # --- 1. パッケージインストール ---
-apt update
+apt-get update
 if [[ "$MODE" == "wss" ]]; then
-    apt install -y nginx certbot python3-certbot-nginx
+    apt-get install -y ca-certificates curl nginx certbot
 else
-    apt install -y ca-certificates curl
+    apt-get install -y ca-certificates curl
 fi
 install_dotnet_sdk
 
 # --- 2. 実行ユーザー作成 ---
-useradd -r -s /sbin/nologin jkcnsl || true
+if ! id "$SERVICE_USER" &>/dev/null; then
+    useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE_USER"
+fi
 
 # --- 3. Node.js インストール（NodeSource）---
 if ! command -v node &>/dev/null; then
     curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
-    apt install -y nodejs
+    apt-get install -y nodejs
 fi
 
 # --- 3b. frontend build ---
+# npm ci と build は別の行にする（set -e は「a && b」の a の失敗では止まらないため）
 PROJECT_DIR="$(dirname "$PROJECT_CSPROJ")"
 CLIENT_DIR="$PROJECT_DIR/client"
 if [ -d "$CLIENT_DIR" ]; then
     pushd "$CLIENT_DIR" > /dev/null
-    npm ci && npm run build
+    npm ci
+    npm run build
     popd > /dev/null
 fi
 
 # --- 4. ビルドして配置 ---
+PUBLISH_DIR="$(mktemp -d /tmp/jkcnsl-cache-publish.XXXXXX)"
+trap 'rm -rf "$PUBLISH_DIR"' EXIT
+
 dotnet publish "$PROJECT_CSPROJ" \
     -c Release -r linux-x64 \
     --self-contained true \
     /p:PublishSingleFile=true \
     /p:IncludeNativeLibrariesForSelfExtract=true \
-    -o /tmp/jkcnsl-cache-publish
+    -o "$PUBLISH_DIR"
 
-mkdir -p "$APP_DIR"
-install /tmp/jkcnsl-cache-publish/jkcnsl-cache "$APP_DIR/jkcnsl-cache"
-cp /tmp/jkcnsl-cache-publish/appsettings.json "$APP_DIR/appsettings.json"
-if [ -d /tmp/jkcnsl-cache-publish/wwwroot ]; then
-    cp -r /tmp/jkcnsl-cache-publish/wwwroot "$APP_DIR/"
+# 本体・wwwroot は root 所有にして、サービス（jkcnsl）からは書き換えられないようにする。
+# サービスが書き込むのは local/（DB・ローカル設定）と .extract/（単一ファイルの展開先）だけ
+install -d -o root -g root -m 755 "$APP_DIR"
+chown root:root "$APP_DIR"
+install -o root -g root -m 755 "$PUBLISH_DIR/jkcnsl-cache" "$APP_DIR/jkcnsl-cache"
+if [ -d "$PUBLISH_DIR/wwwroot" ]; then
+    rm -rf "$APP_DIR/wwwroot"
+    cp -r "$PUBLISH_DIR/wwwroot" "$APP_DIR/wwwroot"
+    chown -R root:root "$APP_DIR/wwwroot"
+    chmod -R u=rwX,go=rX "$APP_DIR/wwwroot"
 fi
+
+if [ -f "$APP_DIR/appsettings.json" ]; then
+    echo "既存の appsettings.json を保持します（接続先・ポートの項目だけ更新します）"
+else
+    install -o root -g "$SERVICE_USER" -m 640 "$PUBLISH_DIR/appsettings.json" "$APP_DIR/appsettings.json"
+fi
+
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$APP_DIR/local" "$APP_DIR/.extract"
+# 以前の版は全体を jkcnsl 所有にしていたので、local/ の中身の所有者だけはそろえておく
+chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/local" "$APP_DIR/.extract"
 
 # --- 5. appsettings.json の各種設定を更新 ---
 if [[ "$MODE" == "wss" ]]; then
@@ -152,30 +215,63 @@ else
     PUBLIC_URL="ws://$LAN_IP:$PORT"
 fi
 
-sed -i "s|\"BindAddress\": \"[^\"]*\"|\"BindAddress\": \"$BIND_ADDR\"|"   "$APP_DIR/appsettings.json"
-sed -i "s|\"MainPort\": [0-9]*|\"MainPort\": $PORT|"                       "$APP_DIR/appsettings.json"
-sed -i "s|\"StatusPort\": [0-9]*|\"StatusPort\": $STATUS_PORT|"            "$APP_DIR/appsettings.json"
-sed -i "s|\"PublicBaseUrl\": \"[^\"]*\"|\"PublicBaseUrl\": \"$PUBLIC_URL\"|" "$APP_DIR/appsettings.json"
-
-mkdir -p "$APP_DIR/.extract"
-chown -R jkcnsl:jkcnsl "$APP_DIR"
+sed -i \
+    -e "s|\"BindAddress\": \"[^\"]*\"|\"BindAddress\": \"$BIND_ADDR\"|" \
+    -e "s|\"MainPort\": [0-9]*|\"MainPort\": $PORT|" \
+    -e "s|\"StatusPort\": [0-9]*|\"StatusPort\": $STATUS_PORT|" \
+    -e "s|\"PublicBaseUrl\": \"[^\"]*\"|\"PublicBaseUrl\": \"$PUBLIC_URL\"|" \
+    "$APP_DIR/appsettings.json"
+# API キーなどを含むので、root と jkcnsl だけが読めるようにする
+chown root:"$SERVICE_USER" "$APP_DIR/appsettings.json"
+chmod 640 "$APP_DIR/appsettings.json"
 
 # --- 6. systemd サービス登録 ---
-cp "$DEPLOY_DIR/jkcnsl-cache.service" /etc/systemd/system/jkcnsl-cache.service
+install -o root -g root -m 644 "$DEPLOY_DIR/jkcnsl-cache.service" /etc/systemd/system/jkcnsl-cache.service
 
 systemctl daemon-reload
 systemctl enable jkcnsl-cache
-systemctl start jkcnsl-cache
+systemctl restart jkcnsl-cache
 
-# --- 7. nginx 設定（wss モードのみ）---
+# --- 7. nginx 設定・TLS 証明書（wss モードのみ）---
 if [[ "$MODE" == "wss" ]]; then
-    sed "s/your-vps.example.com/$DOMAIN/g" "$DEPLOY_DIR/nginx.conf" > "/etc/nginx/sites-available/$DOMAIN"
-    ln -sf "/etc/nginx/sites-available/$DOMAIN" "/etc/nginx/sites-enabled/$DOMAIN"
-    nginx -t
-    systemctl reload nginx
+    SITE_FILE="/etc/nginx/sites-available/$DOMAIN"
+    CERT_FILE="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
+    install -d -m 755 "$ACME_ROOT"
 
-    # --- 8. TLS 証明書取得（Let's Encrypt）---
-    certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL"
+    if [ ! -f "$CERT_FILE" ]; then
+        # 本設定は証明書ファイルを参照するため、証明書がないと nginx -t が通らない。
+        # 先に HTTP だけの仮設定で Let's Encrypt の確認用パスを公開して証明書を取る
+        cat > "$SITE_FILE" <<EOF
+# managed-by: jkcnsl-cache（証明書取得用の仮設定。setup.sh が本設定で置き換えます）
+server {
+    listen 80;
+    server_name $DOMAIN;
+
+    location /.well-known/acme-challenge/ {
+        root $ACME_ROOT;
+    }
+
+    location / {
+        return 404;
+    }
+}
+EOF
+        ln -sf "$SITE_FILE" "/etc/nginx/sites-enabled/$DOMAIN"
+        nginx -t
+        systemctl reload nginx
+
+        certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" \
+            --non-interactive --agree-tos -m "$EMAIL" \
+            --deploy-hook "systemctl reload nginx"
+    else
+        echo "証明書は取得済みです: $CERT_FILE"
+    fi
+
+    sed -e "s/your-vps\.example\.com/$DOMAIN/g" \
+        -e "s|127\.0\.0\.1:5000|127.0.0.1:$PORT|g" \
+        "$DEPLOY_DIR/nginx.conf" > "$SITE_FILE"
+    ln -sf "$SITE_FILE" "/etc/nginx/sites-enabled/$DOMAIN"
+    nginx -t
     systemctl reload nginx
 fi
 
@@ -184,9 +280,13 @@ echo "セットアップ完了 (モード: $MODE)"
 echo "PublicBaseUrl: $PUBLIC_URL"
 echo "メインポート:   $PORT"
 echo "ステータスポート: $STATUS_PORT"
+if [[ "$MODE" == "ws" ]]; then
+    echo "（ws モードではステータスポートも LAN に公開されます。必要ならファイアウォールで制限してください）"
+fi
 echo ""
-echo "appsettings.json を編集してチャンネルの上流URLを設定してください:"
-echo "  $APP_DIR/appsettings.json"
+echo "チャンネルの上流URL・API キーなど自分の設定は次のファイルに書いてください"
+echo "（appsettings.json より優先され、setup.sh / update.sh で上書きされません）:"
+echo "  $APP_DIR/local/appsettings.json"
 echo ""
 echo "設定後にサービスを再起動:"
 echo "  systemctl restart jkcnsl-cache"

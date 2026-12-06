@@ -77,13 +77,49 @@ deploy/ フォルダのファイルを使ってセットアップできます。
 【wss モード（インターネット公開・nginx + Let's Encrypt）】
   > sudo bash deploy/setup.sh --mode wss --domain your-domain.example.com [--email admin@example.com]
 
+  先に HTTP だけの仮設定で証明書を取得（certbot certonly --webroot）してから、
+  deploy/nginx.conf を元にした本設定（HTTPS・WebSocket 転送）に置き換えます。
+  証明書の更新時は nginx を自動で再読み込みします。
+
+setup.sh は何度実行しても構いません。2回目以降は appsettings.json を上書きせず
+（BindAddress / MainPort / StatusPort / PublicBaseUrl だけ更新）、local/ の DB・設定と
+取得済みの証明書はそのまま使います。以前の版の nginx 設定はチャンネル一覧の WebSocket
+（/api/channels/ws）を通さないので、wss モードの既存環境では setup.sh をもう一度実行してください。
+
+【自分の設定の置き場所】
+  上流URL・API キーなど自分の設定は /opt/jkcnsl-cache/local/appsettings.json に書きます。
+  appsettings.json より優先され、setup.sh / update.sh で上書きされません。
+  appsettings.json・local/ は root と実行ユーザー jkcnsl だけが読めるようにしています。
+
+【アップデート】
+  > sudo bash deploy/update.sh
+  appsettings.json と local/ はそのまま残します。新しい版が起動しない（または起動直後に
+  落ちる）ときは、直前の版（/opt/jkcnsl-cache/.previous/）に自動で戻します。
+
+【アンインストール】
+  > sudo bash deploy/uninstall.sh            DB とローカル設定を /var/backups/ に退避してから削除
+  > sudo bash deploy/uninstall.sh --purge    退避せずに削除
+
+【サービスの権限】
+  本体・wwwroot は root 所有で、サービス（jkcnsl ユーザー）が書き込めるのは
+  local/（DB・ローカル設定）と .extract/（単一ファイルの展開先）だけです
+  （systemd の ProtectSystem=strict など。deploy/jkcnsl-cache.service を参照）。
+  DB の場所を appsettings で local/ の外に変える場合は、ReadWritePaths にも追加してください。
+
 手動でセットアップする場合（wss モード）:
 1. フロントエンドをビルドして wwwroot/ を生成する
 2. dotnet publish でビルドし /opt/jkcnsl-cache/ に配置する
 3. appsettings.json の PublicBaseUrl とチャンネルを設定する
 4. deploy/jkcnsl-cache.service を /etc/systemd/system/ にコピーして有効化する
-5. deploy/nginx.conf を /etc/nginx/sites-available/ にコピーして有効化する
-6. certbot で TLS 証明書を取得する
+5. certbot で TLS 証明書を取得する（nginx.conf は証明書を参照するため、先に取得しておく）
+6. deploy/nginx.conf のドメインを置き換えて /etc/nginx/sites-available/ に置き、有効化する
+
+■CI
+  .github/workflows/ci.yml         push・PR ごとにサーバーのテスト、Web クライアント・
+                                   EDCB アップローダー・ws-load のビルド、deploy スクリプトの検査
+  .github/workflows/android-release.yml
+                                   v* タグでクライアント（Windows/Linux/Android）と
+                                   EDCB アップローダーをビルドし、1 つの GitHub Release にまとめて載せる
 
 ■appsettings.json の設定
 
