@@ -57,24 +57,39 @@ const LS_SCHEDULE_CHANNEL_FILTERS_SET = 'jkcnsl-schedule-channel-filters-set'
 const LS_SCHEDULE_CHANNEL_FILTERS_KNOWN = 'jkcnsl-schedule-channel-filters-known'
 const MIN_SCROLL_DURATION_MS = 2000
 const MAX_SCROLL_DURATION_MS = 12000
-let savedOpacity      = Math.min(1, Math.max(0, Number(localStorage.getItem(LS_OPACITY) ?? 1)))
-let savedFontScale    = Math.min(2, Math.max(0.5, Number(localStorage.getItem(LS_FONT_SCALE) ?? 1)))
-let savedScrollDuration = Math.min(MAX_SCROLL_DURATION_MS,
-  Math.max(MIN_SCROLL_DURATION_MS, Number(localStorage.getItem(LS_SCROLL_SPEED) ?? MIN_SCROLL_DURATION_MS)))
-let savedScrollRange = Math.min(1, Math.max(0.5, Number(localStorage.getItem(LS_SCROLL_RANGE) ?? 0.7)))
-let savedScrollLimit = Math.min(400, Math.max(50, Number(localStorage.getItem(LS_SCROLL_LIMIT) ?? 320)))
+// 保存値が壊れていても（手で書き換えた・古い形式など）起動を止めず、既定値に戻す
+function readStoredNumber(key: string, fallback: number, min: number, max: number) {
+  const raw = localStorage.getItem(key)
+  const value = raw === null || raw.trim() === '' ? fallback : Number(raw)
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
+}
+
+function readStoredStringArray(key: string): string[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(key) ?? '[]')
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+let savedOpacity      = readStoredNumber(LS_OPACITY, 1, 0, 1)
+let savedFontScale    = readStoredNumber(LS_FONT_SCALE, 1, 0.5, 2)
+let savedScrollDuration = readStoredNumber(LS_SCROLL_SPEED, MIN_SCROLL_DURATION_MS, MIN_SCROLL_DURATION_MS, MAX_SCROLL_DURATION_MS)
+let savedScrollRange = readStoredNumber(LS_SCROLL_RANGE, 0.7, 0.5, 1)
+let savedScrollLimit = readStoredNumber(LS_SCROLL_LIMIT, 320, 50, 400)
 let savedTheme = localStorage.getItem(LS_THEME) ?? 'navy'
 if (savedTheme === 'pastel') savedTheme = 'white'
 if (!THEME_VALUES.has(savedTheme)) savedTheme = 'navy'
 document.documentElement.dataset.theme = savedTheme
 let sidebarSearchText = localStorage.getItem(LS_SIDEBAR_SEARCH) ?? ''
 let channelProgramGenreColor = localStorage.getItem(LS_CHANNEL_PROGRAM_GENRE_COLOR) === '1'
-const sidebarChannelFilters = new Set<string>(JSON.parse(localStorage.getItem(LS_SIDEBAR_CHANNEL_FILTERS) ?? '[]'))
+const sidebarChannelFilters = new Set<string>(readStoredStringArray(LS_SIDEBAR_CHANNEL_FILTERS))
 let sidebarChannelFiltersInitialized = localStorage.getItem(LS_SIDEBAR_CHANNEL_FILTERS_SET) === '1'
-const scheduleGenreFilters = new Set<string>(JSON.parse(localStorage.getItem(LS_SCHEDULE_GENRE_FILTERS) ?? '[]'))
-const scheduleChannelFilters = new Set<string>(JSON.parse(localStorage.getItem(LS_SCHEDULE_CHANNEL_FILTERS) ?? '[]'))
+const scheduleGenreFilters = new Set<string>(readStoredStringArray(LS_SCHEDULE_GENRE_FILTERS))
+const scheduleChannelFilters = new Set<string>(readStoredStringArray(LS_SCHEDULE_CHANNEL_FILTERS))
 let scheduleChannelFiltersInitialized = localStorage.getItem(LS_SCHEDULE_CHANNEL_FILTERS_SET) === '1'
-const scheduleKnownChannels = new Set<string>(JSON.parse(localStorage.getItem(LS_SCHEDULE_CHANNEL_FILTERS_KNOWN) ?? '[]'))
+const scheduleKnownChannels = new Set<string>(readStoredStringArray(LS_SCHEDULE_CHANNEL_FILTERS_KNOWN))
 let scheduleChannelSearchText = ''
 let scheduleDrag: {
   active: boolean
@@ -102,7 +117,48 @@ let connectionEpoch = 0
 let watchWs: WebSocket | null = null
 let watchKeepSeatTimer: number | null = null
 // text → 投稿時刻(ms)。コメントが届いた時点で照合し自分のものか判定
-const pendingOwnTexts = new Map<string, number>()
+// 自分の投稿を、届いたコメントの中から見分けるための記録（送信順）。
+// 投稿結果にコメント番号（no）が付けば番号で照合し、付かなければ（ニコ生の上流など）本文で照合する。
+// 失敗した投稿や時間切れのものは捨て、他人の同じ本文を自分の投稿と取り違えないようにする
+interface PendingOwnPost {
+  text: string
+  sentAt: number
+  resultReceived: boolean
+  matched: boolean
+  no?: number
+}
+const OWN_POST_MATCH_WINDOW_MS = 15000
+let pendingOwnPosts: PendingOwnPost[] = []
+
+function prunePendingOwnPosts(now: number) {
+  pendingOwnPosts = pendingOwnPosts.filter(post =>
+    !(post.matched && post.resultReceived) && now - post.sentAt < OWN_POST_MATCH_WINDOW_MS)
+}
+
+// 投稿結果（postCommentResult / error）は送信順に返るので、まだ結果の来ていない一番古い投稿に当てる
+function applyOwnPostResult(ok: boolean, no: unknown) {
+  const post = pendingOwnPosts.find(p => !p.resultReceived)
+  if (!post) return
+  if (!ok) {
+    pendingOwnPosts = pendingOwnPosts.filter(p => p !== post)
+    return
+  }
+  post.resultReceived = true
+  if (typeof no === 'number' && Number.isInteger(no)) post.no = no
+  prunePendingOwnPosts(Date.now())
+}
+
+function takeOwnPostMatch(chat: Chat) {
+  const now = Date.now()
+  prunePendingOwnPosts(now)
+  let post = pendingOwnPosts.find(p => !p.matched && p.no !== undefined && p.no === chat.no)
+  // 番号の分からない投稿だけ本文で照合する（番号の分かっている投稿は番号が一致したときだけ）
+  post ??= pendingOwnPosts.find(p => !p.matched && p.no === undefined && p.text === chat.content)
+  if (!post) return false
+  post.matched = true
+  prunePendingOwnPosts(now)
+  return true
+}
 let vposBaseTime: number | null = null
 const LS_COOKIE    = 'jkcnsl-user-cookie'
 const LS_MFA_TOKEN = 'jkcnsl-mfa-token'
@@ -114,8 +170,8 @@ let mfaTrustedToken = localStorage.getItem(LS_MFA_TOKEN) ?? ''
 let savedLoginEmail = localStorage.getItem(LS_LOGIN_EMAIL) ?? ''
 let savedPostMail   = localStorage.getItem(LS_POST_MAIL) ?? DEFAULT_POST_MAIL
 
-const ngSet = new Set<string>(JSON.parse(localStorage.getItem(LS_NG) ?? '[]'))
-const collapsedChannels = new Set<string>(JSON.parse(localStorage.getItem(LS_COLLAPSED_CHANNELS) ?? '[]'))
+const ngSet = new Set<string>(readStoredStringArray(LS_NG))
+const collapsedChannels = new Set<string>(readStoredStringArray(LS_COLLAPSED_CHANNELS))
 const GENRES = [
   { code: '0x0', name: 'ニュース／報道' },
   { code: '0x1', name: 'スポーツ' },
@@ -796,7 +852,7 @@ function doLogout() {
   watchWs = null
   clearWatchKeepSeatTimer()
   vposBaseTime = null
-  pendingOwnTexts.clear()
+  pendingOwnPosts = []
   cookieStatus.textContent = 'ログアウトしました'
   cookieStatus.className = 'cookie-none'
   loginBtn.textContent = 'ログイン'
@@ -927,20 +983,38 @@ function mergeStatusChannels(nextChannels: ChannelInfo[]) {
   return merged
 }
 
+// 失敗が続くほど間隔を延ばし（5 秒→最大 60 秒）、ゆらぎを加えて、サーバー再起動の直後や
+// 接続数の上限で断られたときに全クライアントが同じ瞬間につなぎ直さないようにする
+let channelsStreamFailures = 0
+let channelsStreamRetryTimer: number | null = null
+
+function channelsStreamRetryDelay(failures: number) {
+  const base = Math.min(60000, 5000 * 2 ** Math.max(0, failures - 1))
+  return base * (0.5 + Math.random() * 0.5) + 1000
+}
+
 function connectChannelsStream() {
+  if (channelsStreamRetryTimer !== null) {
+    clearTimeout(channelsStreamRetryTimer)
+    channelsStreamRetryTimer = null
+  }
   channelsWs?.close()
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  channelsWs = new WebSocket(`${proto}://${location.host}/api/channels/ws`)
-  channelsWs.onmessage = e => {
+  const socket = new WebSocket(`${proto}://${location.host}/api/channels/ws`)
+  channelsWs = socket
+  socket.onopen = () => { channelsStreamFailures = 0 }
+  socket.onmessage = e => {
     try {
       handleChannelsStreamMessage(JSON.parse(e.data) as ChannelsStreamMessage)
     } catch { /* ignore */ }
   }
-  channelsWs.onclose = () => {
-    setTimeout(() => {
-      if (!channelsWs || channelsWs.readyState === WebSocket.CLOSED)
-        connectChannelsStream()
-    }, 5000)
+  socket.onclose = () => {
+    if (channelsWs !== socket) return
+    channelsStreamFailures++
+    channelsStreamRetryTimer = window.setTimeout(() => {
+      channelsStreamRetryTimer = null
+      if (channelsWs === socket) connectChannelsStream()
+    }, channelsStreamRetryDelay(channelsStreamFailures))
   }
 }
 
@@ -1722,7 +1796,7 @@ function selectChannel(video: string) {
   watchWs = null
   clearWatchKeepSeatTimer()
   vposBaseTime = null
-  pendingOwnTexts.clear()
+  pendingOwnPosts = []
   overlay?.dispose()
   overlayArea.innerHTML = ''
   overlay = new CommentOverlay(overlayArea)
@@ -1773,10 +1847,15 @@ function connectWs(video: string) {
     updateStageInfo()
     updateConnectionAction()
     setStatus(manualDisconnected ? '切断しました' : `切断 (${e.code}) — 5秒後に再接続`)
+    // 待っている間に切断→再接続やチャンネルの切り替えがあれば、その接続がすでにあるので何もしない
+    // （epoch を見ないと、同じチャンネルへの接続が 2 本になりコメントが二重に流れる）
     if (!manualDisconnected)
-      setTimeout(() => { if (selectedChannel === video && !manualDisconnected) connectWs(video) }, 5000)
+      setTimeout(() => {
+        if (selectedChannel === video && epoch === connectionEpoch && !manualDisconnected) connectWs(video)
+      }, 5000)
   }
   ws.onerror = () => {
+    if (selectedChannel !== video || epoch !== connectionEpoch) return
     wsState = 'disconnected'
     updateStageInfo()
     updateConnectionAction()
@@ -1790,7 +1869,7 @@ function connectWatchWs(video: string) {
   watchWs = null
   clearWatchKeepSeatTimer()
   vposBaseTime = null
-  pendingOwnTexts.clear()
+  pendingOwnPosts = []
   const accountlessPost = isSelectedAccountlessPostSource()
   if (!selectedChannel || (!userCookie && !accountlessPost)) return
   const source = findSourceByKey(video)
@@ -1811,9 +1890,14 @@ function connectWatchWs(video: string) {
         startWatchKeepSeat(obj.data?.keepIntervalSec)
       if (obj.type === 'room' && obj.data?.vposBaseTime)
         vposBaseTime = new Date(obj.data.vposBaseTime).getTime()
-      if (obj.type === 'postCommentResult') setStatus('投稿完了')
-      if (obj.type === 'error')
+      if (obj.type === 'postCommentResult') {
+        applyOwnPostResult(obj.data?.status === undefined || obj.data?.status === 'ok', obj.data?.no)
+        setStatus('投稿完了')
+      }
+      if (obj.type === 'error') {
+        applyOwnPostResult(false, undefined)
         setStatus('投稿失敗: ' + (obj.data?.code ?? '不明'))
+      }
     } catch { /* ignore */ }
   }
   watchWs.onclose = () => {
@@ -1834,7 +1918,7 @@ function disconnectSelectedChannel() {
   ws = null
   watchWs = null
   vposBaseTime = null
-  pendingOwnTexts.clear()
+  pendingOwnPosts = []
   wsState = 'disconnected'
   updateStageInfo()
   updateConnectionAction()
@@ -1854,7 +1938,7 @@ function reconnectSelectedChannel() {
   watchWs = null
   clearWatchKeepSeatTimer()
   vposBaseTime = null
-  pendingOwnTexts.clear()
+  pendingOwnPosts = []
   wsState = 'connecting'
   updateStageInfo()
   updateConnectionAction()
@@ -1884,9 +1968,7 @@ function startWatchKeepSeat(keepIntervalSec: unknown) {
 function handleChat(chat: Chat) {
   if (ngSet.has(chat.user_id)) return
   if (chat.nichan_thread && nichanHiddenThreads.has(chat.nichan_thread)) return
-  const postedAt = pendingOwnTexts.get(chat.content)
-  const isOwn = postedAt !== undefined && Date.now() - postedAt < 15000
-  if (isOwn) pendingOwnTexts.delete(chat.content)
+  const isOwn = takeOwnPostMatch(chat)
   overlay?.add(chat, isOwn)
   if (COMMENT_LOG_ENABLED)
     enqueueCommentLog(chat)
@@ -1894,6 +1976,10 @@ function handleChat(chat: Chat) {
 
 function enqueueCommentLog(chat: Chat) {
   commentLogQueue.push(chat)
+  // ログに残すのは最新 COMMENT_LOG_MAX_ITEMS 件だけなので、それより古いものは待ち行列からも捨てる。
+  // タブが裏にある間は requestAnimationFrame が止まり、捨てないと待ち行列が際限なく伸びる
+  if (commentLogQueue.length > COMMENT_LOG_MAX_ITEMS)
+    commentLogQueue.splice(0, commentLogQueue.length - COMMENT_LOG_MAX_ITEMS)
   if (commentLogFlushScheduled) return
   commentLogFlushScheduled = true
   requestAnimationFrame(flushCommentLog)
@@ -1992,14 +2078,18 @@ function renderNichanThreads() {
     const title = document.createElement('span')
     title.className = 'nichan-thread-title'
     title.textContent = thread.title
-    const link = document.createElement('a')
-    link.className = 'nichan-thread-link'
-    link.href = thread.url
-    link.target = '_blank'
-    link.rel = 'noopener noreferrer'
-    link.textContent = '↗'
-    link.title = 'スレを開く'
-    label.append(title, link)
+    label.append(title)
+    // サーバーが組み立てた 5ch の URL だが、javascript: などが入っても開けないよう https に限る
+    if (/^https:\/\//.test(thread.url)) {
+      const link = document.createElement('a')
+      link.className = 'nichan-thread-link'
+      link.href = thread.url
+      link.target = '_blank'
+      link.rel = 'noopener noreferrer'
+      link.textContent = '↗'
+      link.title = 'スレを開く'
+      label.append(link)
+    }
     nichanThreadsEl.append(label)
   }
 }
@@ -2210,7 +2300,8 @@ function postComment() {
   }
   const text = postText.value.trim()
   if (!text) return
-  pendingOwnTexts.set(text, Date.now())  // 送信前に登録
+  // 送信前に登録（コメントが投稿結果より先に届くことがある）
+  pendingOwnPosts.push({ text, sentAt: Date.now(), resultReceived: false, matched: false })
   const m = parsePostMail(postMail.value)
   const isAnon = postAnonBtn.classList.contains('anon-on')
   const data: {
@@ -2314,10 +2405,32 @@ function updateProgramBanner() {
   overlayArea.classList.add('with-program-banner')
 }
 
+// 1 秒ごとに呼ばれる。構成（バッジ・名前・クラス・リンク）が変わったときだけ組み直し、
+// それ以外は残り秒数などの文字だけ書き換える（中のリンクがクリックの途中で差し替わらないように）。
+// 名前などは textContent で入れる（innerHTML に連結しない）
+let stageInfoLayoutKey = ''
+let stageInfoStatusText: HTMLElement | null = null
+let stageInfoScheduledText: HTMLElement | null = null
+
+function renderStageInfoLayout(key: string, className: string, build: () => void) {
+  if (stageInfoLayoutKey === key) return false
+  stageInfoLayoutKey = key
+  stageInfo.className = className
+  stageInfo.replaceChildren()
+  stageInfoStatusText = null
+  stageInfoScheduledText = null
+  build()
+  return true
+}
+
 function updateStageInfo() {
   if (!selectedChannel) {
-    stageInfo.className = ''
-    stageInfo.innerHTML = '<div class="si-hint">← チャンネルを選択</div>'
+    renderStageInfoLayout('hint', '', () => {
+      const hint = document.createElement('div')
+      hint.className = 'si-hint'
+      hint.textContent = '← チャンネルを選択'
+      stageInfo.append(hint)
+    })
     updateConnectionAction()
     return
   }
@@ -2328,8 +2441,7 @@ function updateStageInfo() {
 
   if (wsState === 'connected') {
     if (!(source?.status === 'fallbackLocal' || source?.sourceType === 'unofficial' && (source.isReserved || source.status === 'retryWaiting'))) {
-      stageInfo.className = 'si-hidden'
-      stageInfo.innerHTML = ''
+      renderStageInfoLayout('hidden', 'si-hidden', () => {})
       updateConnectionAction()
       return
     }
@@ -2340,51 +2452,82 @@ function updateStageInfo() {
     : source?.sourceType === 'refuge' || source?.sourceType === 'local' ? 'si-refuge'
     : source?.sourceType === 'nichan' ? 'si-nichan'
     : source?.sourceType === 'unofficial' ? 'si-unofficial' : 'si-unofficial'
-  const typeBadge = ch ? `<span class="si-badge ${typeClass}">${typeStr}</span>` : ''
-  const nameHtml  = `<div class="si-name">${typeBadge}${ch?.name ?? selectedChannel}</div>`
+  const name = ch?.name ?? selectedChannel
 
-  let statusHtml = ''
+  let statusClass = 'si-connecting'
+  let statusText: string
   if (wsState === 'connected') {
-    statusHtml = source?.status === 'fallbackLocal'
-      ? '<div class="si-status si-connecting">ローカル待避中</div>'
+    statusText = source?.status === 'fallbackLocal'
+      ? 'ローカル待避中'
       : source?.sourceType === 'unofficial' && source.status === 'retryWaiting'
-      ? '<div class="si-status si-connecting">配信情報の取得に失敗しました</div>'
+      ? '配信情報の取得に失敗しました'
       : source?.sourceType === 'unofficial' && source.isReserved
-      ? '<div class="si-status si-connecting">配信開始まで待機中</div>'
-      : '<div class="si-status si-connecting">接続済み</div>'
+      ? '配信開始まで待機中'
+      : '接続済み'
   } else if (wsState === 'connecting') {
-    statusHtml = '<div class="si-status si-connecting">接続中…</div>'
+    statusText = '接続中…'
   } else if (manualDisconnected) {
-    statusHtml = '<div class="si-status si-disconnected">切断中</div>'
+    statusClass = 'si-disconnected'
+    statusText = '切断中'
   } else {
+    statusClass = 'si-disconnected'
     const remain = Math.max(0, Math.ceil((reconnectAt - Date.now()) / 1000))
-    statusHtml = remain > 0
-      ? `<div class="si-status si-disconnected">切断 — ${remain}秒後に再接続</div>`
-      : '<div class="si-status si-disconnected">切断</div>'
+    statusText = remain > 0 ? `切断 — ${remain}秒後に再接続` : '切断'
   }
 
-  let extraHtml = ''
+  let scheduledText: string | null = null
   if (source?.status === 'fallbackLocal') {
     if (source.isReserved && source.scheduledStartUtc) {
       const diff = new Date(source.scheduledStartUtc).getTime() - Date.now()
-      extraHtml = `<div class="si-scheduled" id="si-scheduled-line">◇ ${formatJst(source.scheduledStartUtc)} JST 配信予定 (${formatCountdown(diff)}) / ログインなしで投稿できます</div>`
+      scheduledText = `◇ ${formatJst(source.scheduledStartUtc)} JST 配信予定 (${formatCountdown(diff)}) / ログインなしで投稿できます`
     } else {
-      extraHtml = '<div class="si-scheduled" id="si-scheduled-line">◇ 上流回復までログインなしで投稿できます</div>'
+      scheduledText = '◇ 上流回復までログインなしで投稿できます'
     }
   } else if (source?.sourceType === 'unofficial' && source.status === 'retryWaiting') {
-    extraHtml = '<div class="si-scheduled" id="si-scheduled-line">◇ 次の検索まで待機中</div>'
+    scheduledText = '◇ 次の検索まで待機中'
   } else if (source?.sourceType === 'unofficial' && source.isReserved && source.scheduledStartUtc) {
     const diff = new Date(source.scheduledStartUtc).getTime() - Date.now()
-    extraHtml = `<div class="si-scheduled" id="si-scheduled-line">◇ ${formatJst(source.scheduledStartUtc)} JST 配信予定 (${formatCountdown(diff)})</div>`
+    scheduledText = `◇ ${formatJst(source.scheduledStartUtc)} JST 配信予定 (${formatCountdown(diff)})`
   }
+  const watchTarget = scheduledText !== null && isNicovideoWatchTarget(source?.currentTarget ?? null)
+    ? source!.currentTarget!
+    : null
 
-  stageInfo.className = 'si-panel'
-  stageInfo.innerHTML = nameHtml + statusHtml + extraHtml
-  const scheduledLine = document.getElementById('si-scheduled-line')
-  if (scheduledLine && isNicovideoWatchTarget(source?.currentTarget ?? null)) {
-    scheduledLine.append(' ')
-    appendNicovideoLink(scheduledLine, source!.currentTarget!)
-  }
+  const layoutKey = JSON.stringify(['panel', ch ? typeClass : null, ch ? typeStr : null, name,
+    statusClass, scheduledText !== null, watchTarget])
+  renderStageInfoLayout(layoutKey, 'si-panel', () => {
+    const nameEl = document.createElement('div')
+    nameEl.className = 'si-name'
+    if (ch) {
+      const badge = document.createElement('span')
+      badge.className = `si-badge ${typeClass}`
+      badge.textContent = typeStr
+      nameEl.append(badge)
+    }
+    nameEl.append(name)
+
+    const statusEl = document.createElement('div')
+    statusEl.className = `si-status ${statusClass}`
+    stageInfoStatusText = statusEl
+    stageInfo.append(nameEl, statusEl)
+
+    if (scheduledText !== null) {
+      const scheduledLine = document.createElement('div')
+      scheduledLine.className = 'si-scheduled'
+      const text = document.createElement('span')
+      stageInfoScheduledText = text
+      scheduledLine.append(text)
+      if (watchTarget) {
+        scheduledLine.append(' ')
+        appendNicovideoLink(scheduledLine, watchTarget)
+      }
+      stageInfo.append(scheduledLine)
+    }
+  })
+  if (stageInfoStatusText && stageInfoStatusText.textContent !== statusText)
+    stageInfoStatusText.textContent = statusText
+  if (stageInfoScheduledText && scheduledText !== null && stageInfoScheduledText.textContent !== scheduledText)
+    stageInfoScheduledText.textContent = scheduledText
   updateConnectionAction()
 }
 
@@ -2405,7 +2548,10 @@ renderScheduleGenreOptions()
 renderScheduleChannelOptions()
 fetchStatus()
 connectChannelsStream()
-setInterval(fetchStatus, 5000)
+// ソースの状態（待避中・待機中など）はストリームに載らないので定期的に取り直す。
+// タブが裏にある間は止め、表に戻ったときにすぐ 1 回取り直す
+setInterval(() => { if (!document.hidden) fetchStatus() }, 5000)
+document.addEventListener('visibilitychange', () => { if (!document.hidden) fetchStatus() })
 setInterval(updateStageInfo, 1000)
 setInterval(refreshScheduleClock, 60000)
 updateStageInfo()
