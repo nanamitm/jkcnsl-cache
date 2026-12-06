@@ -28,10 +28,18 @@ public static class NicovideoAuth
         var cookies = new CookieContainer();
 
         // 端末信頼クッキーがあれば付与 → 2FA をスキップできる
+        // クライアントから届いた値なので、Cookie にできない文字（; や , など）を含むときはエラーで返す
         if (!string.IsNullOrEmpty(mfaTrustedDeviceToken))
         {
-            foreach (var d in new[] { "account.nicovideo.jp", ".nicovideo.jp" })
-                cookies.Add(new Cookie("mfa_trusted_device_token", mfaTrustedDeviceToken, "/", d));
+            try
+            {
+                foreach (var d in new[] { "account.nicovideo.jp", ".nicovideo.jp" })
+                    cookies.Add(new Cookie("mfa_trusted_device_token", mfaTrustedDeviceToken, "/", d));
+            }
+            catch (CookieException)
+            {
+                return new LoginResult(Error: "端末信頼トークンの形式が不正です。もう一度ログインしてください");
+            }
         }
 
         var handler = new HttpClientHandler

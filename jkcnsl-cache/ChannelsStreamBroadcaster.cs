@@ -83,29 +83,42 @@ public sealed class ChannelsStreamBroadcaster
             try
             {
                 if (client.WebSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                    await client.WebSocket.CloseAsync(WebSocketCloseStatus.PolicyViolation,
-                        "broadcast send timeout", CancellationToken.None);
+                {
+                    using var closeCts = new CancellationTokenSource(CloseTimeout);
+                    await client.WebSocket.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation,
+                        "broadcast send timeout", closeCts.Token);
+                }
             }
-            catch { }
+            catch
+            {
+                client.WebSocket.Abort();
+            }
         }
     }
 
-    public async Task CloseAllAsync(CancellationToken ct)
-    {
-        foreach (var (id, client) in _clients.ToArray())
+    // サーバー停止時に全クライアントへ close を送る。相手の応答（close ハンドシェイク）は待たず、
+    // 送信も時間制限付きで並列に行い、間に合わなければ Abort する。
+    // 応答しないクライアントがいても停止処理が止まらないようにするため。
+    public Task CloseAllAsync() =>
+        Task.WhenAll(_clients.ToArray().Select(async kv =>
         {
+            Remove(kv.Key);
+            var ws = kv.Value.WebSocket;
             try
             {
-                if (client.WebSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
-                    await client.WebSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Server stopping", ct);
+                if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                {
+                    using var cts = new CancellationTokenSource(CloseTimeout);
+                    await ws.CloseOutputAsync(WebSocketCloseStatus.EndpointUnavailable, "Server stopping", cts.Token);
+                }
             }
-            catch { }
-            finally
+            catch
             {
-                Remove(id);
+                ws.Abort();
             }
-        }
-    }
+        }));
+
+    internal static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
 
     private sealed class StreamClient(WebSocket webSocket)
     {
