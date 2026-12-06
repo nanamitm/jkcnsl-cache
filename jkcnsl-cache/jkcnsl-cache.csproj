@@ -12,4 +12,9 @@
     <PackageReference Include="protobuf-net" Version="3.2.30" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- tests/jkcnsl-cache.Tests から internal のテスト用 API を使う -->
+    <InternalsVisibleTo Include="jkcnsl-cache.Tests" />
+  </ItemGroup>
+
 </Project>

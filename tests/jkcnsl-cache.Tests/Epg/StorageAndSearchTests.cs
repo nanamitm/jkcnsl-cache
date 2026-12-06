@@ -1,0 +1,107 @@
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+
+namespace jkcnsl_cache.Tests.Epg;
+
+public sealed class EpgStorageServiceTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "jkcnsl-epgdb-" + Guid.NewGuid().ToString("N"));
+
+    private EpgStorageService Create() =>
+        new(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["EpgStorage:DbPath"] = Path.Combine(_dir, "epg.db"),
+            ["EpgStorage:RetentionDays"] = "60",
+        }).Build(), NullLogger<EpgStorageService>.Instance);
+
+    private static EpgProgram P(string title, DateTimeOffset start) =>
+        new(title, start, start.AddHours(1), "test", null, null);
+
+    [Fact]
+    public void Save_BeforeBackgroundStart_CreatesSchema()
+    {
+        // ProgramInfoService が ExecuteAsync より先に保存しに来ても失われない
+        var storage = Create();
+        var start = DateTimeOffset.UtcNow;
+        storage.SavePrograms("jk1", [P("a", start)]);
+        Assert.Single(storage.QueryPrograms(start.AddHours(-1), start.AddHours(2))["jk1"]);
+    }
+
+    [Fact]
+    public void DateRange_IncludesImportedPrograms()
+    {
+        var storage = Create();
+        var saved = DateTimeOffset.UtcNow;
+        var imported = saved.AddDays(3);
+        storage.SavePrograms("jk1", [P("a", saved)]);
+        storage.ReplaceImportedPrograms("jk1", [P("b", imported)]);
+
+        var (earliest, latest) = storage.GetDateRange();
+        Assert.Equal(saved.ToUnixTimeSeconds(), earliest!.Value.ToUnixTimeSeconds());
+        Assert.Equal(imported.ToUnixTimeSeconds(), latest!.Value.ToUnixTimeSeconds());
+    }
+
+    [Fact]
+    public void Cleanup_AlsoRemovesOldImportedPrograms()
+    {
+        var storage = Create();
+        var old = DateTimeOffset.UtcNow.AddDays(-90);
+        var recent = DateTimeOffset.UtcNow;
+        storage.ReplaceImportedPrograms("jk1", [P("old", old)]);
+        storage.ReplaceImportedPrograms("jk2", [P("recent", recent)]);
+
+        storage.CleanupOldForTest();
+
+        var all = storage.QueryImportedPrograms(old.AddDays(-1), recent.AddDays(1));
+        Assert.False(all.ContainsKey("jk1"));
+        Assert.True(all.ContainsKey("jk2"));
+    }
+
+    public void Dispose()
+    {
+        SqliteConnection.ClearAllPools();
+        try { Directory.Delete(_dir, recursive: true); } catch { }
+    }
+}
+
+public sealed class CommentStorageServiceTests : IDisposable
+{
+    private readonly string _file = Path.Combine(Path.GetTempPath(), "jkcnsl-notadir-" + Guid.NewGuid().ToString("N"));
+
+    [Fact]
+    public async Task Start_WithUnusableDbPath_DoesNotFailOrBlockHostStartup()
+    {
+        // ディレクトリにしたい場所がファイルなので DB を作れない
+        File.WriteAllText(_file, "x");
+        var service = new CommentStorageService(
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["CommentStorage:DbPath"] = Path.Combine(_file, "sub", "comments.db"),
+            }).Build(),
+            NullLogger<CommentStorageService>.Instance);
+
+        await service.StartAsync(CancellationToken.None);   // 以前はここで例外になりサーバーが起動しなかった
+        await service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    public void Dispose()
+    {
+        try { File.Delete(_file); } catch { }
+    }
+}
+
+public class NicovideoSearchMatchTests
+{
+    private static readonly string[] Names = ChannelList.All.Select(c => c.Name).Distinct().ToArray();
+
+    [Theory]
+    [InlineData("【ニコニコ実況】BS10", "BS10", true)]
+    [InlineData("【ニコニコ実況】BS10スターチャンネル", "BS10", false)]
+    [InlineData("【ニコニコ実況】BS10スターチャンネル", "BS10スターチャンネル", true)]
+    [InlineData("【ニコニコ実況】BS日テレ", "BS日テレ", true)]
+    [InlineData("【ニコニコ実況】BS朝日", "BS日テレ", false)]
+    [InlineData("【ニコニコ実況】NHK BSプレミアム4K", "NHK BS", false)]
+    public void TitleMatchesChannel_PrefersLongestChannelName(string title, string name, bool expected) =>
+        Assert.Equal(expected, NicovideoSearchService.TitleMatchesChannel(title, name, Names));
+}

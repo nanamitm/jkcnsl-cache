@@ -44,13 +44,36 @@ public sealed class CommentStorageService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        var dir = Path.GetDirectoryName(Path.GetFullPath(_dbPath));
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
+        // .NET 8 の BackgroundService は最初の await までを起動処理の中で同期実行する。
+        // DB を開く・古い行を消すといった重い処理で起動を止めないよう、先に制御を返す。
+        await Task.Yield();
 
-        await using var conn = OpenConnection();
-        InitSchema(conn);
-        CleanupOld(conn);
+        // DB を開けない（ディスク・権限など）ときもサーバー全体は止めず、時間を置いてやり直す。
+        // その間に届いたコメントはキュー（上限あり）にためておく。
+        SqliteConnection? conn = null;
+        while (conn == null)
+        {
+            try
+            {
+                var dir = Path.GetDirectoryName(Path.GetFullPath(_dbPath));
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+                conn = OpenConnection();
+                InitSchema(conn);
+            }
+            catch (Exception ex)
+            {
+                conn?.Dispose();
+                conn = null;
+                _logger.LogError(ex, "コメント保存DBを開けません。30秒後に再試行します: {Path}", _dbPath);
+                try { await Task.Delay(TimeSpan.FromSeconds(30), ct); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
+
+        await using var _ = conn;
+        try { CleanupOld(conn); }
+        catch (Exception ex) { _logger.LogWarning(ex, "コメント保存: 古いレコードの削除に失敗しました"); }
 
         var lastCleanup = DateTimeOffset.UtcNow;
         var batch = new List<CommentEntry>(64);
