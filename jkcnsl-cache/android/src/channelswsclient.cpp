@@ -28,11 +28,14 @@ QString ChannelsWsClient::buildWsUrl() const {
 }
 
 void ChannelsWsClient::connectTo(const QString &serverBaseUrl) {
+    // abort() は disconnected を同期で出す。再接続を止めてから切らないと、onDisconnected が
+    // 1 秒後の再接続を仕掛け、この後で開いた接続をそのタイマーが開き直してしまう
+    m_shouldConnect = false;
+    m_ws.abort();
+    m_reconnectTimer.stop();
     m_baseUrl = serverBaseUrl;
     m_shouldConnect = true;
     m_reconnectMs = 1000;
-    m_reconnectTimer.stop();
-    m_ws.abort();
     m_ws.open(QUrl(buildWsUrl()));
 }
 
@@ -43,6 +46,7 @@ void ChannelsWsClient::disconnectNow() {
 }
 
 void ChannelsWsClient::onConnected() {
+    m_lastErrorText.clear();
     m_connected = true;
     m_reconnectMs = 1000;
     emit connectedChanged();
@@ -69,12 +73,20 @@ void ChannelsWsClient::onTextMessage(const QString &message) {
 }
 
 void ChannelsWsClient::onError(QAbstractSocket::SocketError) {
-    emit errorMessage(m_ws.errorString());
-    if (m_shouldConnect && !m_reconnectTimer.isActive())
+    // 再試行のたびに同じエラーを出さないよう、前回と内容が変わったときだけ知らせる
+    // （次につながったら忘れるので、切れ直したときはまた知らせる）
+    const QString text = m_ws.errorString();
+    if (text != m_lastErrorText) {
+        m_lastErrorText = text;
+        emit errorMessage(text);
+    }
+    if (m_shouldConnect)
         scheduleReconnect();
 }
 
 void ChannelsWsClient::scheduleReconnect() {
+    // errorOccurred と disconnected の両方から呼ばれるので、待っている間は二重に延ばさない
+    if (m_reconnectTimer.isActive()) return;
     m_reconnectTimer.start(m_reconnectMs);
     m_reconnectMs = qMin(m_reconnectMs * 2, 30'000);
 }

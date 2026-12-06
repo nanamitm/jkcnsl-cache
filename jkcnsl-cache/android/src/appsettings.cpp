@@ -33,10 +33,11 @@ void AppSettings::setTheme(const QString &t) {
 }
 
 double AppSettings::fontScale() const {
-    return m_settings.value(QStringLiteral("fontScale"), 1.0).toDouble();
+    return qBound(0.5, m_settings.value(QStringLiteral("fontScale"), 1.0).toDouble(), 2.0);
 }
 
 void AppSettings::setFontScale(double scale) {
+    scale = qBound(0.5, scale, 2.0);
     if (qFuzzyCompare(fontScale(), scale)) return;
     m_settings.setValue(QStringLiteral("fontScale"), scale);
     emit fontScaleChanged();

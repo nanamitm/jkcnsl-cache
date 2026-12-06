@@ -12,6 +12,26 @@ Item {
     readonly property int    scrollMs:        (typeof settings !== "undefined") ? settings.scrollSpeed : 7000
     readonly property double scrollRange:     (typeof settings !== "undefined") ? settings.scrollRange : 0.5
     readonly property int    staticDisplayMs: 3000  // ue/shita の表示時間 (ms)
+    // 同時に表示するコメント数の上限。超えたら古いものから消す（勢いのあるチャンネルで
+    // 縁取り付きの Text が数百個動き続けないように。Web 版の maxScrollComments に相当）
+    readonly property int    maxScrollItems:  150
+    readonly property int    maxStaticItems:  40
+
+    property var scrollItems: []
+    property var staticItems: []
+
+    function trackItem(list, obj, max) {
+        list.push(obj)
+        while (list.length > max) {
+            const old = list.shift()
+            if (old) old.destroy()
+        }
+    }
+
+    function untrackItem(list, obj) {
+        const i = list.indexOf(obj)
+        if (i >= 0) list.splice(i, 1)
+    }
 
     // ─── トラック管理 ─────────────────────────────────────────────────
     property var scrollTrackReady: []   // naka: 右→左スクロール用
@@ -40,6 +60,7 @@ Item {
             y:         track * trackH,
         })
         if (!obj) return
+        trackItem(scrollItems, obj, maxScrollItems)
         Qt.callLater(function() {
             if (!obj) return
             const w   = Math.max(obj.implicitWidth, 20)
@@ -94,6 +115,7 @@ Item {
             y:         yPos,
         })
         if (!obj) return
+        trackItem(staticItems, obj, maxStaticItems)
 
         tracks[track] = Date.now() + staticDisplayMs
         Qt.callLater(function() { if (obj) obj.startDisplay(staticDisplayMs) })
@@ -118,6 +140,7 @@ Item {
                 id: anim; running: false
                 onFinished: txt.destroy()
             }
+            Component.onDestruction: root.untrackItem(root.scrollItems, txt)
         }
     }
 
@@ -152,6 +175,7 @@ Item {
                 from: 1.0; to: 0.0; duration: 400
                 onFinished: stxt.destroy()
             }
+            Component.onDestruction: root.untrackItem(root.staticItems, stxt)
         }
     }
 }

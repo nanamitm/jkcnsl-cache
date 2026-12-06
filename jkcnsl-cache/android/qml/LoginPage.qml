@@ -75,6 +75,7 @@ Page {
                     id: errLabel
                     anchors { fill: parent; margins: 8 }
                     text: loginService.error
+                    textFormat: Text.PlainText
                     color: "#ffffff"
                     wrapMode: Text.WordWrap
                     font.pixelSize: 13

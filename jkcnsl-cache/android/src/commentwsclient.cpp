@@ -36,6 +36,8 @@ void CommentWsClient::doConnect() {
 }
 
 void CommentWsClient::connectTo(const QString &serverBaseUrl, const QString &channel) {
+    // abort() は disconnected を同期で出すので、先に再接続を止めておく
+    m_shouldConnect = false;
     m_ws.abort();
     m_reconnectTimer.stop();
     m_baseUrl  = serverBaseUrl;
@@ -96,8 +98,9 @@ void CommentWsClient::handleNichanThreads(const QJsonObject &message) {
     QVariantList threads;
     for (const auto &value : message[QStringLiteral("threads")].toArray()) {
         const auto t = value.toObject();
+        // ブラウザーで開くので https の URL に限る（サーバーは 5ch の https URL を送る）
         const QString url = t[QStringLiteral("url")].toString();
-        if (url.isEmpty()) continue;
+        if (!url.startsWith(QLatin1String("https://"))) continue;
         QVariantMap map;
         map[QStringLiteral("id")]           = t[QStringLiteral("id")].toString();
         map[QStringLiteral("title")]        = t[QStringLiteral("title")].toString();
@@ -117,6 +120,8 @@ void CommentWsClient::clearNichanThreads() {
 }
 
 void CommentWsClient::scheduleReconnect() {
+    // errorOccurred と disconnected の両方から呼ばれるので、待っている間は二重に延ばさない
+    if (m_reconnectTimer.isActive()) return;
     m_reconnectTimer.start(m_reconnectMs);
     m_reconnectMs = qMin(m_reconnectMs * 2, 30'000);
 }

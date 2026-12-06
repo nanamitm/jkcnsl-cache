@@ -40,6 +40,8 @@ void WatchWsClient::connectTo(const QString &serverBaseUrl,
                                const QString &channel,
                                const QString &userSession)
 {
+    // abort() は disconnected を同期で出すので、先に再接続を止めておく
+    m_shouldConnect = false;
     m_ws.abort();
     m_keepSeatTimer.stop();
     m_reconnectTimer.stop();
@@ -65,6 +67,11 @@ void WatchWsClient::disconnectNow() {
     m_keepSeatTimer.stop();
     m_reconnectTimer.stop();
     m_ws.close();
+    // 画面を閉じた後にログイン状態が変わっても、前のチャンネルへつなぎ直さないよう忘れる
+    if (!m_channel.isEmpty()) {
+        m_channel.clear();
+        emit channelChanged();
+    }
 }
 
 // 接続後すぐにクライアントから初期メッセージを送る
@@ -74,8 +81,13 @@ void WatchWsClient::sendHandshake() {
 
     QJsonObject data;
     data[QStringLiteral("room")] = room;
-    if (!m_userSession.isEmpty())
-        data[QStringLiteral("cookie")] = m_userSession;
+    // サーバーはこの値をそのまま Cookie ヘッダーにしてニコニコへ送るので、
+    // Web クライアントと同じく "user_session=<値>" の形にする
+    if (!m_userSession.isEmpty()) {
+        data[QStringLiteral("cookie")] = m_userSession.startsWith(QLatin1String("user_session="))
+            ? m_userSession
+            : QStringLiteral("user_session=") + m_userSession;
+    }
 
     QJsonObject msg;
     msg[QStringLiteral("data")] = data;
@@ -112,7 +124,8 @@ void WatchWsClient::onTextMessage(const QString &message) {
     const auto data = obj[QStringLiteral("data")].toObject();
 
     if (type == QLatin1String("seat")) {
-        const int interval = data[QStringLiteral("keepIntervalSec")].toInt(30);
+        // 0 や負の値で keepSeat を送り続けないよう、Web クライアントと同じ 5〜300 秒に収める
+        const int interval = qBound(5, data[QStringLiteral("keepIntervalSec")].toInt(30), 300);
         m_keepSeatTimer.start(interval * 1000);
 
     } else if (type == QLatin1String("room")) {
@@ -128,9 +141,12 @@ void WatchWsClient::onTextMessage(const QString &message) {
         }
 
     } else if (type == QLatin1String("postCommentResult")) {
-        // 投稿成功: chat.no を返す
+        // 投稿成功: コメント番号を返す（ローカル待避中のサーバーは data.no、上流は data.chat.no。無ければ 0）
         const auto chat = data[QStringLiteral("chat")].toObject();
-        emit postSuccess(chat[QStringLiteral("no")].toInt());
+        const int no = data.contains(QStringLiteral("no"))
+            ? data[QStringLiteral("no")].toInt()
+            : chat[QStringLiteral("no")].toInt();
+        emit postSuccess(no);
 
     } else if (type == QLatin1String("error")) {
         const QString code = data[QStringLiteral("code")].toString();
@@ -177,6 +193,8 @@ qint64 WatchWsClient::currentVpos() const {
 }
 
 void WatchWsClient::scheduleReconnect() {
+    // errorOccurred と disconnected の両方から呼ばれるので、待っている間は二重に延ばさない
+    if (m_reconnectTimer.isActive()) return;
     m_reconnectTimer.start(m_reconnectMs);
     m_reconnectMs = qMin(m_reconnectMs * 2, 30'000);
 }
