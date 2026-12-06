@@ -1,0 +1,43 @@
+# 依存関係の更新 PR を週に 1 回まとめて作る。
+# マイナー・パッチ更新はエコシステムごとに 1 つの PR にまとめ、メジャー更新は個別の PR にする
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /jkcnsl-cache/client
+    schedule:
+      interval: weekly
+    groups:
+      web-client:
+        update-types: [minor, patch]
+
+  - package-ecosystem: nuget
+    directories:
+      - /jkcnsl-cache
+      - /tests/jkcnsl-cache.Tests
+      - /tools/jkcnsl-edcb-epg-uploader
+    schedule:
+      interval: weekly
+    groups:
+      nuget:
+        update-types: [minor, patch]
+    ignore:
+      # サーバーとテストは .NET 8 向け。Microsoft.* の新しいメジャー版は新しい .NET を前提にすることが
+      # 多いので、.NET 自体を上げるときにまとめて上げる
+      - dependency-name: "Microsoft.*"
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: gomod
+    directory: /tools/jkcnsl-ws-load
+    schedule:
+      interval: weekly
+    groups:
+      ws-load:
+        update-types: [minor, patch]

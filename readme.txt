@@ -115,8 +115,18 @@ setup.sh は何度実行しても構いません。2回目以降は appsettings.
 6. deploy/nginx.conf のドメインを置き換えて /etc/nginx/sites-available/ に置き、有効化する
 
 ■CI
-  .github/workflows/ci.yml         push・PR ごとにサーバーのテスト、Web クライアント・
+  .github/workflows/ci.yml         push・PR ごとにサーバー・Web クライアント・Qt クライアントのテスト、
                                    EDCB アップローダー・ws-load のビルド、deploy スクリプトの検査
+  .github/dependabot.yml           依存関係（Actions・npm・NuGet・Go）の更新 PR を週 1 回作成
+
+■テスト
+  サーバー:          > dotnet test tests/jkcnsl-cache.Tests/jkcnsl-cache.Tests.csproj
+  Web クライアント:  > cd jkcnsl-cache/client && npm test
+                     （DOM に依存しない処理を src/clientLogic.ts・src/postMail.ts に分けてテストしている）
+  Qt クライアント:   > cmake -S jkcnsl-cache/android -B build-qt -DJKCNSL_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH=<Qt>
+                     > cmake --build build-qt && ctest --test-dir build-qt
+                     （src/protocol.cpp とチャンネル・コメントのモデルが対象。QSettings を使うクラスは、
+                       実行した人の本物の設定に書き込むため対象外）
   .github/workflows/android-release.yml
                                    v* タグでクライアント（Windows/Linux/Android）と
                                    EDCB アップローダーをビルドし、1 つの GitHub Release にまとめて載せる

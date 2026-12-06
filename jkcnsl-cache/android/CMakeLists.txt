@@ -48,7 +48,16 @@ qt_add_executable(jkcnsl-qt
     src/loginservice.cpp
     src/appsettings.h
     src/appsettings.cpp
+    src/protocol.h
+    src/protocol.cpp
 )
+
+# 単体テスト（デスクトップ向けのビルドだけ。cmake -DJKCNSL_BUILD_TESTS=ON で有効にし、ctest で実行）
+option(JKCNSL_BUILD_TESTS "Build the Qt client unit tests" OFF)
+if(JKCNSL_BUILD_TESTS AND NOT ANDROID)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
 
 if(WIN32)
     enable_language(RC)

@@ -1,4 +1,5 @@
 #include "channelswsclient.h"
+#include "protocol.h"
 #include <QJsonDocument>
 
 ChannelsWsClient::ChannelsWsClient(QObject *parent)
@@ -21,10 +22,7 @@ ChannelsWsClient::ChannelsWsClient(QObject *parent)
 }
 
 QString ChannelsWsClient::buildWsUrl() const {
-    QString url = m_baseUrl;
-    url.replace(QStringLiteral("https://"), QStringLiteral("wss://"));
-    url.replace(QStringLiteral("http://"),  QStringLiteral("ws://"));
-    return url + QStringLiteral("/api/channels/ws");
+    return Protocol::webSocketUrl(m_baseUrl, QStringLiteral("/api/channels/ws"));
 }
 
 void ChannelsWsClient::connectTo(const QString &serverBaseUrl) {
@@ -88,5 +86,5 @@ void ChannelsWsClient::scheduleReconnect() {
     // errorOccurred と disconnected の両方から呼ばれるので、待っている間は二重に延ばさない
     if (m_reconnectTimer.isActive()) return;
     m_reconnectTimer.start(m_reconnectMs);
-    m_reconnectMs = qMin(m_reconnectMs * 2, 30'000);
+    m_reconnectMs = Protocol::nextReconnectDelayMs(m_reconnectMs);
 }
