@@ -188,6 +188,42 @@ DBに保存されているEPGデータの放送日範囲を返します。クラ
 
 ソース選択には `snapshot.channels[].sources[]` を使い、変化する値の更新には `stats` と `programs` を使ってください。
 
+同時接続数には上限があります（全体 `CacheServer:ChannelsStreamMaxConnections` 既定 2000、クライアント IP ごと `CacheServer:ChannelsStreamMaxConnectionsPerClient` 既定 20）。超えた場合は WebSocket を受け付けず HTTP `503` を返すので、時間を置いて再接続してください。
+
+## `GET /api/channels`
+
+NX-Jikkyo の getchannels 互換の XML を返します（2秒キャッシュ）。NicoJK の `channelsUri` 向けです。新しいクライアントは `/api/channels/ws` を使ってください。
+
+## `POST /api/login`
+
+ニコニコアカウントでログインし、コメント投稿用の `user_session` を返します。サーバーはメールアドレスとパスワードをニコニコへ中継するだけで、保存もログ出力もしません。
+
+リクエスト（`Content-Type: application/json`）:
+
+```json
+{ "email": "...", "password": "...", "mfaTrustedDeviceToken": "前回受け取った値 または null" }
+```
+
+レスポンス（いずれも HTTP 200）:
+
+- 成功: `{ "userSession": "...", "mfaTrustedDeviceToken": "..." }`
+- 2段階認証が必要: `{ "mfaRequired": true, "mfaToken": "..." }`（`mfaToken` は5分間有効）
+- 失敗: `{ "error": "表示用メッセージ" }`
+
+## `POST /api/login/mfa`
+
+`/api/login` で `mfaRequired` が返ったときに、ワンタイムパスワードを送ります。
+
+```json
+{ "mfaToken": "...", "otp": "123456", "trustDevice": true }
+```
+
+レスポンスは `/api/login` の成功・失敗と同じ形です。`trustDevice` が `true` なら `mfaTrustedDeviceToken` が返り、次回の `/api/login` に渡すと2段階認証を省略できます。
+
+### 回数制限
+
+`/api/login` と `/api/login/mfa` は合わせてクライアント IP ごとに回数制限があります（既定は 300 秒あたり 10 回。`CacheServer:LoginRateLimit:PermitLimit` / `WindowSeconds` で変更）。超えた場合は HTTP `429` と `Retry-After` ヘッダー、`{ "error": "..." }` を返します。リバースプロキシ配下では、同じホスト（ループバック）のプロキシが付ける `X-Forwarded-For` からクライアント IP を判断します。
+
 ## コメント接続
 
 接続には、ソース情報で提供されるURLを使います。
