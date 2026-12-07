@@ -556,12 +556,14 @@ static async Task HandleChannelsStreamAsync(
 {
     using var receiveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
     var receiveTask = DrainWebSocketAsync(ws, receiveCts.Token);
-    var clientId = streamBroadcaster.Add(ws);
+    Guid? clientId = null;
 
     try
     {
-        await streamBroadcaster.SendAsync(clientId,
-            ChannelsStreamPayloads.CreateChannelsSnapshot(mgr, config, programInfoService, channelCatalog, intervalSec), ct);
+        clientId = await streamBroadcaster.AddWithInitialAsync(ws,
+            () => ChannelsStreamPayloads.CreateChannelsSnapshot(mgr, config, programInfoService, channelCatalog, intervalSec), ct);
+        if (clientId is null)
+            return;
 
         // 以後の stats 配信は ChannelsStatsBroadcastService が全クライアントへ一括配信するため、
         // ここでは接続維持（受信ドレイン）と切断検知だけを行う。
@@ -572,7 +574,8 @@ static async Task HandleChannelsStreamAsync(
     catch (InvalidOperationException) { }
     finally
     {
-        streamBroadcaster.Remove(clientId);
+        if (clientId is { } id)
+            streamBroadcaster.Remove(id);
         await receiveCts.CancelAsync();
         try { await receiveTask; } catch { }
         if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)

@@ -19,12 +19,14 @@ public static class NicovideoAuth
     private const string LoginUrl  = "https://account.nicovideo.jp/login?site=niconico";
     private const string LoginPost = "https://account.nicovideo.jp/login/redirector?site=niconico";
 
+    private const int MaxMfaSessions = 1000;
     private record MfaSession(HttpClient Http, CookieContainer Cookies, string MfaUri, DateTime Expires);
     private static readonly ConcurrentDictionary<string, MfaSession> _mfaSessions = new();
 
     public static async Task<LoginResult> LoginAsync(
         string email, string password, string? mfaTrustedDeviceToken, CancellationToken ct)
     {
+        CleanupExpired();
         var cookies = new CookieContainer();
 
         // 端末信頼クッキーがあれば付与 → 2FA をスキップできる
@@ -56,7 +58,7 @@ public static class NicovideoAuth
 
         try
         {
-            var req = new HttpRequestMessage(HttpMethod.Post, LoginPost)
+            using var req = new HttpRequestMessage(HttpMethod.Post, LoginPost)
             {
                 Content = new FormUrlEncodedContent(new Dictionary<string, string>
                 {
@@ -66,7 +68,7 @@ public static class NicovideoAuth
             };
             req.Headers.Add("Referer", LoginUrl);
 
-            var resp = await http.SendAsync(req, ct);
+            using var resp = await http.SendAsync(req, ct);
 
             // 成功: x-niconico-id ヘッダーが返る
             if (resp.Headers.Contains("x-niconico-id"))
@@ -115,6 +117,7 @@ public static class NicovideoAuth
     public static async Task<LoginResult> SubmitMfaAsync(
         string mfaToken, string otp, bool trustDevice, CancellationToken ct)
     {
+        CleanupExpired();
         if (!_mfaSessions.TryRemove(mfaToken, out var session))
             return new LoginResult(Error: "セッションが見つかりません（タイムアウト: 5分）");
 
@@ -137,13 +140,13 @@ public static class NicovideoAuth
                 if (trustDevice)
                     formData.Add(new("is_mfa_trusted_device", "true"));
 
-                var req = new HttpRequestMessage(HttpMethod.Post, session.MfaUri)
+                using var req = new HttpRequestMessage(HttpMethod.Post, session.MfaUri)
                 {
                     Content = new FormUrlEncodedContent(formData),
                 };
                 req.Headers.Add("Referer", session.MfaUri);
 
-                var resp = await session.Http.SendAsync(req, ct);
+                using var resp = await session.Http.SendAsync(req, ct);
 
                 if (!resp.Headers.Contains("x-niconico-id"))
                     return new LoginResult(Error: "ワンタイムパスワードが正しくありません");
@@ -186,5 +189,14 @@ public static class NicovideoAuth
         foreach (var kv in _mfaSessions)
             if (now > kv.Value.Expires && _mfaSessions.TryRemove(kv.Key, out var s))
                 s.Http.Dispose();
+
+        // 上限を超えた場合は期限が最も古いセッションから破棄する
+        if (_mfaSessions.Count > MaxMfaSessions)
+        {
+            var overflow = _mfaSessions.Count - MaxMfaSessions;
+            foreach (var kv in _mfaSessions.OrderBy(kv => kv.Value.Expires).Take(overflow))
+                if (_mfaSessions.TryRemove(kv.Key, out var s))
+                    s.Http.Dispose();
+        }
     }
 }

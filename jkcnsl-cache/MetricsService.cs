@@ -130,7 +130,11 @@ public sealed class MetricsService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _lastCpuTime = _process.TotalProcessorTime;
+        lock (_lock)
+        {
+            _process.Refresh();
+            _lastCpuTime = _process.TotalProcessorTime;
+        }
         _lastGc0 = GC.CollectionCount(0);
         _lastGc1 = GC.CollectionCount(1);
         _lastGc2 = GC.CollectionCount(2);
@@ -145,11 +149,24 @@ public sealed class MetricsService : BackgroundService
         catch (OperationCanceledException) { }
     }
 
+    public override void Dispose()
+    {
+        base.Dispose();
+        lock (_lock)
+            _process.Dispose();
+    }
+
     private MetricsSample CreateSample(DateTimeOffset now)
     {
-        _process.Refresh();
+        TimeSpan cpuTime;
+        long workingSet64;
+        lock (_lock)
+        {
+            _process.Refresh();
+            cpuTime = _process.TotalProcessorTime;
+            workingSet64 = _process.WorkingSet64;
+        }
         var elapsed = Math.Max(0.001, (now - _lastSampleAt).TotalSeconds);
-        var cpuTime = _process.TotalProcessorTime;
         var cpuPercent = Math.Clamp(
             (cpuTime - _lastCpuTime).TotalMilliseconds / (elapsed * 1000 * Environment.ProcessorCount) * 100,
             0,
@@ -189,7 +206,7 @@ public sealed class MetricsService : BackgroundService
             queueDrops - _lastQueueDrops,
             queueDisconnects - _lastQueueDisconnects,
             Math.Round(cpuPercent, 2),
-            Math.Round(_process.WorkingSet64 / 1024d / 1024d, 1),
+            Math.Round(workingSet64 / 1024d / 1024d, 1),
             Math.Round(GC.GetTotalMemory(false) / 1024d / 1024d, 1),
             gc0 - _lastGc0,
             gc1 - _lastGc1,

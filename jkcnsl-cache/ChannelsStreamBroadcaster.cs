@@ -29,6 +29,37 @@ public sealed class ChannelsStreamBroadcaster
         return id;
     }
 
+    // 初回メッセージ（snapshot 等）を、どのブロードキャストよりも先に届ける。
+    // 送信ロックを握った状態でブロードキャスト対象へ登録し、そのあとで snapshot を作って送る。
+    // - 登録より後に作るので、登録前に流れた更新は snapshot に含まれている
+    // - 登録後に流れた更新はロック待ちになり、snapshot の後に届く（取りこぼさない）
+    public async Task<Guid?> AddWithInitialAsync(WebSocket ws, Func<object> createInitialPayload, CancellationToken ct)
+    {
+        if (ws.State != WebSocketState.Open)
+            return null;
+
+        var id = Guid.NewGuid();
+        var client = new StreamClient(ws, holdSendLock: true);
+        _clients[id] = client;
+
+        ReadOnlyMemory<byte> bytes;
+        try
+        {
+            bytes = Serialize(createInitialPayload());
+        }
+        catch
+        {
+            Remove(id);
+            client.ReleaseSendLock();
+            throw;
+        }
+
+        if (await SendToClientAsync(id, client, bytes, ct, sendLockHeld: true))
+            return id;
+        Remove(id);
+        return null;
+    }
+
     public void Remove(Guid id) => _clients.TryRemove(id, out _);
 
     public Task SendAsync(Guid id, object payload, CancellationToken ct)
@@ -58,24 +89,30 @@ public sealed class ChannelsStreamBroadcaster
         return Encoding.UTF8.GetBytes(json);
     }
 
-    private async Task SendToClientAsync(Guid id, StreamClient client, ReadOnlyMemory<byte> bytes, CancellationToken ct)
+    // sendLockHeld: 呼び出し元が client の送信ロックを握っている（送信後にこのメソッドで解放する）
+    private async Task<bool> SendToClientAsync(Guid id, StreamClient client, ReadOnlyMemory<byte> bytes, CancellationToken ct,
+        bool sendLockHeld = false)
     {
         if (client.WebSocket.State != WebSocketState.Open)
         {
+            if (sendLockHeld)
+                client.ReleaseSendLock();
             Remove(id);
-            return;
+            return false;
         }
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(_sendTimeout);
         try
         {
-            await client.SendAsync(bytes, timeoutCts.Token);
+            await client.SendAsync(bytes, timeoutCts.Token, sendLockHeld);
+            return true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // 呼び出し元のキャンセル（切断・アプリ終了）。タイムアウト扱いにせず、
             // 通常のクローズ処理（CloseAllAsync や接続ハンドラの finally）に任せる。
+            return false;
         }
         catch
         {
@@ -93,6 +130,7 @@ public sealed class ChannelsStreamBroadcaster
             {
                 client.WebSocket.Abort();
             }
+            return false;
         }
     }
 
@@ -120,17 +158,29 @@ public sealed class ChannelsStreamBroadcaster
 
     internal static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
 
-    private sealed class StreamClient(WebSocket webSocket)
+    private sealed class StreamClient
     {
-        private readonly SemaphoreSlim _sendLock = new(1, 1);
+        private readonly SemaphoreSlim _sendLock;
 
-        public WebSocket WebSocket { get; } = webSocket;
-
-        public async Task SendAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct)
+        // holdSendLock: 送信ロックを握った状態で作る（初回メッセージを最初に送るため）
+        public StreamClient(WebSocket webSocket, bool holdSendLock = false)
         {
-            if (WebSocket.State != WebSocketState.Open) return;
+            WebSocket = webSocket;
+            _sendLock = new SemaphoreSlim(holdSendLock ? 0 : 1, 1);
+        }
 
-            await _sendLock.WaitAsync(ct);
+        public WebSocket WebSocket { get; }
+
+        public void ReleaseSendLock() => _sendLock.Release();
+
+        // lockHeld: 呼び出し元がすでに送信ロックを握っている。どちらの場合も終了時に解放する
+        public async Task SendAsync(ReadOnlyMemory<byte> bytes, CancellationToken ct, bool lockHeld = false)
+        {
+            if (!lockHeld)
+            {
+                if (WebSocket.State != WebSocketState.Open) return;
+                await _sendLock.WaitAsync(ct);
+            }
             try
             {
                 if (WebSocket.State == WebSocketState.Open)
