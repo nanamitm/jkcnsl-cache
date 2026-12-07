@@ -97,6 +97,12 @@ func main() {
 	if clients < 0 {
 		log.Fatal("--clients must be >= 0")
 	}
+	if duration <= 0 {
+		log.Fatal("--duration must be > 0")
+	}
+	if reportInterval <= 0 {
+		log.Fatal("--report-interval must be > 0")
+	}
 	if postRate > 0 && watchURL == "" {
 		log.Fatal("--watch-url is required when --post-rate is greater than 0")
 	}
@@ -236,6 +242,9 @@ func runClient(
 		m.connectFailed.Add(1)
 		connectResults <- struct{}{}
 		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			log.Printf("client=%d connect failed: status=%s err=%v", id, resp.Status, err)
 		}
 		return
@@ -299,8 +308,11 @@ func runPoster(
 		ready <- ok
 	}
 
-	conn, _, err := dialer.DialContext(ctx, url, http.Header{})
+	conn, resp, err := dialer.DialContext(ctx, url, http.Header{})
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		log.Printf("poster client=%d connect failed: %v", id, err)
 		m.watchFailed.Add(1)
 		sendReady(false)

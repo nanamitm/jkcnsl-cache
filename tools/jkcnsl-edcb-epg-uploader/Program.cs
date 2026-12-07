@@ -525,7 +525,12 @@ internal sealed class SettingsForm : Form
         Controls.Add(root);
 
         _scheduler.StatusChanged += OnSchedulerStatusChanged;
-        FormClosed += (_, _) => _scheduler.StatusChanged -= OnSchedulerStatusChanged;
+        FormClosed += (_, _) =>
+        {
+            _scheduler.StatusChanged -= OnSchedulerStatusChanged;
+            _statusTimer.Stop();
+            _statusTimer.Dispose();
+        };
     }
 
     private void SaveSettings()
@@ -1025,7 +1030,19 @@ internal sealed class LogViewerForm : Form
 
         if (InvokeRequired)
         {
-            BeginInvoke(() => OnEntryAdded(entry));
+            try
+            {
+                BeginInvoke(() => OnEntryAdded(entry));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                // 閉じかけの画面には渡せないので捨てる
+            }
+            return;
+        }
+
+        if (IsDisposed)
+        {
             return;
         }
 
@@ -1226,8 +1243,14 @@ internal sealed class UploadScheduler : IDisposable
         }
     }
 
+    private int _disposed;
+
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
         _cts.Cancel();
         try
         {
