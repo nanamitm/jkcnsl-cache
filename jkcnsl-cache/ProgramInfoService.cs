@@ -131,6 +131,12 @@ public sealed class ProgramInfoService : BackgroundService
         _http.DefaultRequestHeaders.TryAddWithoutValidation("X-TVer-Platform-Type", "web");
     }
 
+    public override void Dispose()
+    {
+        base.Dispose();
+        _http.Dispose();
+    }
+
     public ProgramInfo? GetProgram(string video)
     {
         lock (_lock)
@@ -700,7 +706,7 @@ public sealed class ProgramInfoService : BackgroundService
         lock (_lock)
         {
             if (_epgPrograms.TryGetValue("jk333", out var programs))
-                epgPrograms["jk333"] = programs;
+                epgPrograms["jk333"] = programs.ToList();
         }
     }
 
@@ -712,7 +718,7 @@ public sealed class ProgramInfoService : BackgroundService
         lock (_lock)
         {
             if (_epgPrograms.TryGetValue("jk531", out var programs))
-                epgPrograms["jk531"] = programs;
+                epgPrograms["jk531"] = programs.ToList();
         }
     }
 
@@ -725,7 +731,7 @@ public sealed class ProgramInfoService : BackgroundService
         lock (_lock)
         {
             if (_epgPrograms.TryGetValue(channelVideo, out var programs))
-                epgPrograms[channelVideo] = programs;
+                epgPrograms[channelVideo] = programs.ToList();
         }
     }
 
@@ -738,7 +744,7 @@ public sealed class ProgramInfoService : BackgroundService
         lock (_lock)
         {
             if (_epgPrograms.TryGetValue(channelVideo, out var programs))
-                epgPrograms[channelVideo] = programs;
+                epgPrograms[channelVideo] = programs.ToList();
         }
     }
 
@@ -751,7 +757,7 @@ public sealed class ProgramInfoService : BackgroundService
         lock (_lock)
         {
             if (_epgPrograms.TryGetValue(channelVideo, out var programs))
-                epgPrograms[channelVideo] = programs;
+                epgPrograms[channelVideo] = programs.ToList();
         }
     }
 
@@ -1335,13 +1341,21 @@ public sealed class ProgramInfoService : BackgroundService
     private List<EpgProgram> ParseBs4SubChannelPrograms(string html, string channelVideo)
         => ParseRakurakuSubChannelPrograms(html, "bs4-subchannel");
 
-    private List<EpgProgram> ParseRakurakuSubChannelPrograms(string html, string source)
+    internal List<EpgProgram> ParseRakurakuSubChannelPrograms(string html, string source)
     {
-        var broadcastDates = Regex.Matches(html, @"data-date-string=""(?<date>\d{8})""",
+        // 日付と dayBlocks は出現順（位置）で対応付けるので、読めない日付を捨てると以降の日が 1 日ずつずれる。
+        // 1 件でも読めなければ、ずれたデータを返さずにこのページごと無視する
+        var parsedDates = Regex.Matches(html, @"data-date-string=""(?<date>\d{8})""",
                 RegexOptions.Singleline | RegexOptions.IgnoreCase)
             .Cast<Match>()
-            .Select(match => DateOnly.ParseExact(match.Groups["date"].Value, "yyyyMMdd"))
+            .Select(match => DateOnly.TryParseExact(match.Groups["date"].Value, "yyyyMMdd", out var d) ? (DateOnly?)d : null)
             .ToArray();
+        if (parsedDates.Any(d => d is null))
+        {
+            _logger.LogWarning("[ProgramInfo] {Source}: 不正な放送日を含むため番組表を無視します", source);
+            return new List<EpgProgram>();
+        }
+        var broadcastDates = parsedDates.Select(d => d!.Value).ToArray();
         var dayBlocks = Regex.Matches(html,
                 @"<div class=""broadcaster_box\b[^""]*""[^>]*>\s*<ul>(?<body>.*?)</ul>\s*</div>",
                 RegexOptions.Singleline | RegexOptions.IgnoreCase)
@@ -1676,10 +1690,12 @@ public sealed class ProgramInfoService : BackgroundService
             RegexOptions.CultureInvariant);
         if (!match.Success)
             return null;
-        return new DateOnly(
-            int.Parse(match.Groups["year"].Value),
-            int.Parse(match.Groups["month"].Value),
-            int.Parse(match.Groups["day"].Value));
+        if (!int.TryParse(match.Groups["year"].Value, out var year) ||
+            !int.TryParse(match.Groups["month"].Value, out var month) ||
+            !int.TryParse(match.Groups["day"].Value, out var day))
+            return null;
+        try { return new DateOnly(year, month, day); }
+        catch (ArgumentOutOfRangeException) { return null; }
     }
 
     private static bool TryParseAtxTime(string text, out int hour, out int minute)
@@ -1687,7 +1703,8 @@ public sealed class ProgramInfoService : BackgroundService
         var parts = text.Split(':', 2);
         if (parts.Length == 2 &&
             int.TryParse(parts[0], out hour) &&
-            int.TryParse(parts[1], out minute))
+            int.TryParse(parts[1], out minute) &&
+            hour >= 0 && minute is >= 0 and <= 59)
             return true;
 
         hour = 0;
@@ -1699,7 +1716,8 @@ public sealed class ProgramInfoService : BackgroundService
     {
         if (text.Length == 4 &&
             int.TryParse(text[..2], out hour) &&
-            int.TryParse(text[2..], out minute))
+            int.TryParse(text[2..], out minute) &&
+            hour >= 0 && minute is >= 0 and <= 59)
             return true;
 
         hour = 0;
