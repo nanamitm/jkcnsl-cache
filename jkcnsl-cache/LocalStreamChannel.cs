@@ -100,8 +100,7 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
         {
             Interlocked.Increment(ref _clientLimitRejects);
             _metrics.RecordChannelLimitReject();
-            await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation,
-                "localstream client limit", CancellationToken.None);
+            await CloseQuietlyAsync(ws, WebSocketCloseStatus.PolicyViolation, "localstream client limit");
             return;
         }
 
@@ -109,8 +108,7 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
         {
             Interlocked.Increment(ref _totalLimitRejects);
             _metrics.RecordTotalLimitReject();
-            await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation,
-                "localstream total client limit", CancellationToken.None);
+            await CloseQuietlyAsync(ws, WebSocketCloseStatus.PolicyViolation, "localstream total client limit");
             return;
         }
 
@@ -120,8 +118,9 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
         foreach (var message in GetHistorySnapshot())
             client.Enqueue(message);
 
-        var sendTask = SendLoopAsync(client, ct);
-        var receiveTask = ReceiveUntilCloseAsync(ws, ct);
+        using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var sendTask = SendLoopAsync(client, sessionCts.Token);
+        var receiveTask = ReceiveUntilCloseAsync(ws, sessionCts.Token);
 
         try
         {
@@ -134,8 +133,12 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
             _localClients.TryRemove(client.Id, out _);
             lease?.Dispose();
             client.Complete();
-            // close の応答を待たない（応答しないクライアントでこのセッションが終わらなくなるのを防ぐ）
+            // close の応答を待たない（応答しないクライアントでこのセッションが終わらなくなるのを防ぐ）。
+            // cancel より先に送る: 受信待ちの ReceiveAsync をキャンセルすると WebSocket が Aborted になり、
+            // close フレームを送れずにクライアントからは異常切断（1006）に見えてしまう
             await CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
+            await sessionCts.CancelAsync();
+            try { await Task.WhenAll(sendTask, receiveTask); } catch { }
         }
     }
 
@@ -450,9 +453,12 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
         public void MarkSent()
         {
             var now = DateTimeOffset.UtcNow;
-            if (now - _lastSentUtc > _dropStreakReset)
-                _dropStreak = 0;
-            _lastSentUtc = now;
+            lock (_queue)
+            {
+                if (now - _lastSentUtc > _dropStreakReset)
+                    _dropStreak = 0;
+                _lastSentUtc = now;
+            }
         }
 
         public void Complete()
