@@ -18,7 +18,26 @@ Page {
 
     // 選択日・放送開始時刻
     property string selectedDate: Qt.formatDate(new Date(), "yyyy-MM-dd")
-    property int    startHour:    4
+    property int    startHour:    5
+
+    // 表示中の放送日の開始・終了時刻 (ms)
+    readonly property double gridStartMs: {
+        const d = scheduleService.scheduleData
+        if (d && d.startAt) {
+            const parsed = new Date(d.startAt).getTime()
+            if (!isNaN(parsed)) return parsed
+        }
+        const p = selectedDate.split("-")
+        return new Date(+p[0], +p[1] - 1, +p[2], startHour, 0, 0, 0).getTime()
+    }
+    readonly property double gridEndMs: {
+        const d = scheduleService.scheduleData
+        if (d && d.endAt) {
+            const parsed = new Date(d.endAt).getTime()
+            if (!isNaN(parsed)) return parsed
+        }
+        return gridStartMs + 86400000
+    }
 
     // 現在時刻ライン X 座標 (-1 = 非表示)
     property real nowX: -1
@@ -79,13 +98,12 @@ Page {
     }
 
     // ─── 現在時刻計算 ─────────────────────────────────────────────────
+    // 番組枠と同じ gridStartMs/gridEndMs（サーバーの startAt/endAt 基準）で位置を出す。
+    // 端末のローカル日付から作ると、端末が JST 以外のとき番組枠とずれる
     function calcNowX() {
-        const now = new Date()
-        const p   = selectedDate.split("-")
-        const gridStart = new Date(+p[0], +p[1] - 1, +p[2], startHour, 0, 0, 0)
-        const gridEnd   = new Date(gridStart.getTime() + 86400000)
-        if (now < gridStart || now >= gridEnd) return -1
-        return Math.round((now - gridStart) / 60000 * pxPerMin)
+        const now = Date.now()
+        if (now < gridStartMs || now >= gridEndMs) return -1
+        return Math.round((now - gridStartMs) / 60000 * pxPerMin)
     }
     function updateNowX(scrollToNow) {
         nowX = calcNowX()
@@ -369,7 +387,8 @@ Page {
                             channelData:    modelData
                             rowHeight:      rowH
                             pxPerMin:       root.pxPerMin
-                            startHour:      root.startHour
+                            gridStartMs:    root.gridStartMs
+                            gridEndMs:      root.gridEndMs
                             clr:            root.clr
                             selectedGenres: root.selectedGenres
                         }
@@ -396,12 +415,13 @@ Page {
 
     // ─── 番組行コンポーネント ─────────────────────────────────────────
     component ProgramRow: Item {
-        property var  channelData
-        property int  rowHeight
-        property real pxPerMin
-        property int  startHour
-        property var  clr
-        property var  selectedGenres: ({})
+        property var    channelData
+        property int    rowHeight
+        property real   pxPerMin
+        property double gridStartMs
+        property double gridEndMs
+        property var    clr
+        property var    selectedGenres: ({})
 
         height: rowHeight
         width: 1440 * pxPerMin
@@ -409,25 +429,18 @@ Page {
         Repeater {
             model: channelData ? channelData.programs : []
             Rectangle {
-                property int offsetMin: {
-                    const s = new Date(modelData.startAt)
-                    const gridStart = new Date(s)
-                    gridStart.setHours(startHour, 0, 0, 0)
-                    if (s < gridStart)
-                        gridStart.setDate(gridStart.getDate() - 1)
-                    return Math.max(0, Math.round((s - gridStart) / 60000))
-                }
-                property int durationMin: {
-                    const s = new Date(modelData.startAt)
-                    const e = new Date(modelData.endAt)
-                    return Math.max(1, Math.round((e - s) / 60000))
-                }
+                readonly property double clippedStart: Math.max(gridStartMs, new Date(modelData.startAt).getTime())
+                readonly property double clippedEnd:   Math.min(gridEndMs, new Date(modelData.endAt).getTime())
+                property int offsetMin: Math.max(0, Math.round((clippedStart - gridStartMs) / 60000))
+                property int durationMin: Math.max(1, Math.round((clippedEnd - clippedStart) / 60000))
                 // ジャンルフィルター: 非アクティブなジャンルは暗く
                 readonly property bool genreActive: {
                     const keys = Object.keys(selectedGenres)
                     return keys.length === 0 || selectedGenres[modelData.genreCode] === true
                 }
 
+                // 放送日の枠に 1 分もかからない番組（枠の外）は描かない
+                visible: clippedEnd > clippedStart
                 x:       offsetMin * pxPerMin
                 width:   durationMin * pxPerMin
                 height:  rowHeight
@@ -458,7 +471,8 @@ Page {
 
     // ─── ヘルパー ─────────────────────────────────────────────────────
     function shiftDate(dateStr, days) {
-        const d = new Date(dateStr)
+        const p = dateStr.split("-")
+        const d = new Date(+p[0], +p[1] - 1, +p[2])
         d.setDate(d.getDate() + days)
         return Qt.formatDate(d, "yyyy-MM-dd")
     }
