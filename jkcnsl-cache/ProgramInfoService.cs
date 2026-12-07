@@ -1343,13 +1343,19 @@ public sealed class ProgramInfoService : BackgroundService
 
     private List<EpgProgram> ParseRakurakuSubChannelPrograms(string html, string source)
     {
-        var broadcastDates = Regex.Matches(html, @"data-date-string=""(?<date>\d{8})""",
+        // 日付と dayBlocks は出現順（位置）で対応付けるので、読めない日付を捨てると以降の日が 1 日ずつずれる。
+        // 1 件でも読めなければ、ずれたデータを返さずにこのページごと無視する
+        var parsedDates = Regex.Matches(html, @"data-date-string=""(?<date>\d{8})""",
                 RegexOptions.Singleline | RegexOptions.IgnoreCase)
             .Cast<Match>()
             .Select(match => DateOnly.TryParseExact(match.Groups["date"].Value, "yyyyMMdd", out var d) ? (DateOnly?)d : null)
-            .Where(d => d.HasValue)
-            .Select(d => d!.Value)
             .ToArray();
+        if (parsedDates.Any(d => d is null))
+        {
+            _logger.LogWarning("[ProgramInfo] {Source}: 不正な放送日を含むため番組表を無視します", source);
+            return new List<EpgProgram>();
+        }
+        var broadcastDates = parsedDates.Select(d => d!.Value).ToArray();
         var dayBlocks = Regex.Matches(html,
                 @"<div class=""broadcaster_box\b[^""]*""[^>]*>\s*<ul>(?<body>.*?)</ul>\s*</div>",
                 RegexOptions.Singleline | RegexOptions.IgnoreCase)
