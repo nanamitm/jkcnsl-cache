@@ -102,6 +102,8 @@ install_dotnet_sdk
 
 PUBLISH_DIR="$(mktemp -d /tmp/jkcnsl-cache-publish.XXXXXX)"
 NEED_ROLLBACK=0
+# サービスを止めてから差し替えに入るまでの間に失敗したら、今の版のまま起動し直す
+NEED_RESTART=0
 
 # Restart=always のため、起動直後に落ちても is-active は active に見えることがある。
 # 一定時間待って、同じプロセス（MainPID）のまま動き続けているかで判定する
@@ -146,10 +148,14 @@ rollback() {
 
 cleanup() {
     local rc=$?
-    rm -rf "$PUBLISH_DIR"
+    rm -rf "$PUBLISH_DIR" "$BACKUP_DIR.new"
     if [[ "$rc" -ne 0 && "$NEED_ROLLBACK" -eq 1 ]]; then
         NEED_ROLLBACK=0
         rollback
+    elif [[ "$rc" -ne 0 && "$NEED_RESTART" -eq 1 ]]; then
+        # 退避の途中で失敗した（まだ差し替えていない）。今の版のまま起動し直す
+        echo "エラー: 現在の版の退避に失敗しました。差し替えずに今の版で起動し直します" >&2
+        systemctl start "$SERVICE" || true
     fi
 }
 trap cleanup EXIT
@@ -163,18 +169,24 @@ echo "      ビルド完了"
 
 # --- 3. サービス停止・今の版を退避 ---
 echo "[3/5] サービス停止・現在の版を退避中..."
+NEED_RESTART=1
 systemctl stop "$SERVICE"
-rm -rf "$BACKUP_DIR"
-install -d -o root -g root -m 700 "$BACKUP_DIR"
+# いったん別の場所へ退避し、全部そろってから入れ替える
+# （途中で失敗しても、前回の退避 .previous は消えずに残る）
+rm -rf "$BACKUP_DIR.new"
+install -d -o root -g root -m 700 "$BACKUP_DIR.new"
 if [ -f "$APP_DIR/jkcnsl-cache" ]; then
-    cp -p "$APP_DIR/jkcnsl-cache" "$BACKUP_DIR/jkcnsl-cache"
+    cp -p "$APP_DIR/jkcnsl-cache" "$BACKUP_DIR.new/jkcnsl-cache"
 fi
 if [ -d "$APP_DIR/wwwroot" ]; then
-    cp -rp "$APP_DIR/wwwroot" "$BACKUP_DIR/wwwroot"
+    cp -rp "$APP_DIR/wwwroot" "$BACKUP_DIR.new/wwwroot"
 fi
 if [ -f /etc/systemd/system/jkcnsl-cache.service ]; then
-    cp -p /etc/systemd/system/jkcnsl-cache.service "$BACKUP_DIR/jkcnsl-cache.service"
+    cp -p /etc/systemd/system/jkcnsl-cache.service "$BACKUP_DIR.new/jkcnsl-cache.service"
 fi
+rm -rf "$BACKUP_DIR"
+mv "$BACKUP_DIR.new" "$BACKUP_DIR"
+NEED_RESTART=0
 NEED_ROLLBACK=1
 
 # --- 4. 差し替え ---
