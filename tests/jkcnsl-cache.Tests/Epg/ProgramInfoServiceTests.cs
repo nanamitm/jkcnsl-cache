@@ -245,6 +245,44 @@ public sealed class ProgramInfoServiceTests : IDisposable
         Assert.False(service.IsInEpgUpdateAvoidWindow(DateTimeOffset.UtcNow));
     }
 
+    // らくらく番組表（BS4/BS-TBS サブチャンネル）形式の HTML。日付ごとに 1 番組（20:00 開始）
+    private static string RakurakuHtml(params string[] dates)
+    {
+        var sb = new StringBuilder();
+        foreach (var d in dates)
+            sb.Append($@"<th data-date-string=""{d}""></th>");
+        for (var i = 0; i < dates.Length; i++)
+            sb.Append($@"<div class=""broadcaster_box""><ul>" +
+                $@"<li data-program=""p{i}"" style=""height: 60px""><a href=""/p/{i}"">" +
+                $@"<span class=""time"">20:00</span><span class=""title"">番組{i}</span></a></li>" +
+                "</ul></div>");
+        return sb.ToString();
+    }
+
+    [Fact]
+    public void Rakuraku_PairsEachDayBlockWithItsDate()
+    {
+        var service = Create();
+        var programs = service.ParseRakurakuSubChannelPrograms(RakurakuHtml("20261115", "20261116"), "test");
+
+        Assert.Equal(2, programs.Count);
+        Assert.Equal(new DateTimeOffset(2026, 11, 15, 20, 0, 0, TimeSpan.FromHours(9)), programs[0].StartAt);
+        Assert.Equal("番組0", programs[0].Title);
+        Assert.Equal(new DateTimeOffset(2026, 11, 16, 20, 0, 0, TimeSpan.FromHours(9)), programs[1].StartAt);
+        Assert.Equal("番組1", programs[1].Title);
+    }
+
+    [Fact]
+    public void Rakuraku_InvalidDate_IgnoresWholePageInsteadOfShiftingDays()
+    {
+        var service = Create();
+        // 2 日目が存在しない日付。捨てて詰めると 3 日目の番組が 2 日目の日付になってしまう
+        var programs = service.ParseRakurakuSubChannelPrograms(
+            RakurakuHtml("20261115", "20261399", "20261117"), "test");
+
+        Assert.Empty(programs);
+    }
+
     public void Dispose()
     {
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();

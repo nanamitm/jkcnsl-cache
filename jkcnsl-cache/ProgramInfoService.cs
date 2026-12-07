@@ -1341,7 +1341,7 @@ public sealed class ProgramInfoService : BackgroundService
     private List<EpgProgram> ParseBs4SubChannelPrograms(string html, string channelVideo)
         => ParseRakurakuSubChannelPrograms(html, "bs4-subchannel");
 
-    private List<EpgProgram> ParseRakurakuSubChannelPrograms(string html, string source)
+    internal List<EpgProgram> ParseRakurakuSubChannelPrograms(string html, string source)
     {
         // 日付と dayBlocks は出現順（位置）で対応付けるので、読めない日付を捨てると以降の日が 1 日ずつずれる。
         // 1 件でも読めなければ、ずれたデータを返さずにこのページごと無視する
