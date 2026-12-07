@@ -90,18 +90,53 @@ public class ChannelsStreamBroadcasterTests
     {
         var broadcaster = Create();
         var stuck = new UnresponsiveWebSocket();
-        var stuckId = await broadcaster.AddWithInitialAsync(stuck, new { type = "snapshot" }, CancellationToken.None);
+        var stuckId = await broadcaster.AddWithInitialAsync(stuck, () => new { type = "snapshot" }, CancellationToken.None);
         Assert.Null(stuckId);
         Assert.True(stuck.Aborted);
 
         var recording = new RecordingWebSocket();
-        var id = await broadcaster.AddWithInitialAsync(recording, new { type = "snapshot" }, CancellationToken.None);
+        var id = await broadcaster.AddWithInitialAsync(recording, () => new { type = "snapshot" }, CancellationToken.None);
         Assert.NotNull(id);
         await broadcaster.BroadcastAsync(new { type = "stats" }, CancellationToken.None);
 
         Assert.Equal(2, recording.SentMessages.Count);
         Assert.Contains("\"snapshot\"", recording.SentMessages[0]);
         Assert.Contains("\"stats\"", recording.SentMessages[1]);
+    }
+
+    [Fact]
+    public async Task AddWithInitial_BroadcastDuringSnapshot_IsDeliveredAfterSnapshot()
+    {
+        var broadcaster = Create();
+        var recording = new RecordingWebSocket();
+        Task? broadcastDuringSnapshot = null;
+
+        // snapshot を作っている最中（登録直後・送信前）に流れた更新も、取りこぼさず snapshot の後に届くこと
+        var id = await broadcaster.AddWithInitialAsync(recording, () =>
+        {
+            broadcastDuringSnapshot = broadcaster.BroadcastAsync(new { type = "programs" }, CancellationToken.None);
+            Assert.False(broadcastDuringSnapshot.IsCompleted);
+            return new { type = "snapshot" };
+        }, CancellationToken.None);
+        Assert.NotNull(id);
+        await broadcastDuringSnapshot!;
+
+        Assert.Equal(2, recording.SentMessages.Count);
+        Assert.Contains("\"snapshot\"", recording.SentMessages[0]);
+        Assert.Contains("\"programs\"", recording.SentMessages[1]);
+    }
+
+    [Fact]
+    public async Task AddWithInitial_FactoryThrows_UnregistersClient()
+    {
+        var broadcaster = Create();
+        var recording = new RecordingWebSocket();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            broadcaster.AddWithInitialAsync(recording, () => throw new InvalidOperationException(), CancellationToken.None));
+        await broadcaster.BroadcastAsync(new { type = "stats" }, CancellationToken.None);
+
+        Assert.Empty(recording.SentMessages);
     }
 }
 

@@ -561,7 +561,7 @@ static async Task HandleChannelsStreamAsync(
     try
     {
         clientId = await streamBroadcaster.AddWithInitialAsync(ws,
-            ChannelsStreamPayloads.CreateChannelsSnapshot(mgr, config, programInfoService, channelCatalog, intervalSec), ct);
+            () => ChannelsStreamPayloads.CreateChannelsSnapshot(mgr, config, programInfoService, channelCatalog, intervalSec), ct);
         if (clientId is null)
             return;
 
