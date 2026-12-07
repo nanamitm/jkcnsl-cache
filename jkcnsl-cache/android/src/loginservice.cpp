@@ -1,4 +1,5 @@
 #include "loginservice.h"
+#include "protocol.h"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkReply>
@@ -23,8 +24,9 @@ void LoginService::login(const QString &baseUrl,
     if (!mfaTrustedDeviceToken.isEmpty())
         body[QStringLiteral("mfaTrustedDeviceToken")] = mfaTrustedDeviceToken;
 
-    QNetworkRequest req(QUrl(baseUrl + QStringLiteral("/api/login")));
+    QNetworkRequest req(QUrl(Protocol::httpUrl(baseUrl, QStringLiteral("/api/login"))));
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setTransferTimeout(15000);
     auto *reply = m_nam.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
@@ -47,8 +49,9 @@ void LoginService::submitMfa(const QString &baseUrl,
     body[QStringLiteral("otp")]         = otp;
     body[QStringLiteral("trustDevice")] = trustDevice;
 
-    QNetworkRequest req(QUrl(baseUrl + QStringLiteral("/api/login/mfa")));
+    QNetworkRequest req(QUrl(Protocol::httpUrl(baseUrl, QStringLiteral("/api/login/mfa"))));
     req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setTransferTimeout(15000);
     auto *reply = m_nam.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();

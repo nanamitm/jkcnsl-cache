@@ -176,6 +176,6 @@ void ChannelModel::applyPrograms(const QJsonObject &msg) {
         m_channels[row].program = parseProgram(o["program"]);
         const auto idx = index(row);
         emit dataChanged(idx, idx,
-            {ProgramTitleRole, ProgramStartRole, ProgramEndRole, ProgramGenreRole, HasProgramRole});
+            {ProgramTitleRole, ProgramStartRole, ProgramEndRole, ProgramGenreRole, ProgramGenreCodeRole, HasProgramRole});
     }
 }
