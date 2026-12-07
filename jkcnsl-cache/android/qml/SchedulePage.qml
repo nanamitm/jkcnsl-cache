@@ -98,13 +98,12 @@ Page {
     }
 
     // ─── 現在時刻計算 ─────────────────────────────────────────────────
+    // 番組枠と同じ gridStartMs/gridEndMs（サーバーの startAt/endAt 基準）で位置を出す。
+    // 端末のローカル日付から作ると、端末が JST 以外のとき番組枠とずれる
     function calcNowX() {
-        const now = new Date()
-        const p   = selectedDate.split("-")
-        const gridStart = new Date(+p[0], +p[1] - 1, +p[2], startHour, 0, 0, 0)
-        const gridEnd   = new Date(gridStart.getTime() + 86400000)
-        if (now < gridStart || now >= gridEnd) return -1
-        return Math.round((now - gridStart) / 60000 * pxPerMin)
+        const now = Date.now()
+        if (now < gridStartMs || now >= gridEndMs) return -1
+        return Math.round((now - gridStartMs) / 60000 * pxPerMin)
     }
     function updateNowX(scrollToNow) {
         nowX = calcNowX()
@@ -440,6 +439,8 @@ Page {
                     return keys.length === 0 || selectedGenres[modelData.genreCode] === true
                 }
 
+                // 放送日の枠に 1 分もかからない番組（枠の外）は描かない
+                visible: clippedEnd > clippedStart
                 x:       offsetMin * pxPerMin
                 width:   durationMin * pxPerMin
                 height:  rowHeight
