@@ -76,8 +76,8 @@ public static partial class NichanDatParser
         if (text.Length > maxLength)
         {
             // サロゲートペア（絵文字など）の途中で切ると、単独のサロゲートが残って文字化けする
-            var cut = maxLength - 1;
-            if (char.IsHighSurrogate(text[cut - 1]))
+            var cut = Math.Max(0, maxLength - 1);
+            if (cut > 0 && char.IsHighSurrogate(text[cut - 1]))
                 cut--;
             text = text[..cut] + "…";
         }
