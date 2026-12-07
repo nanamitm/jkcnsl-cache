@@ -213,7 +213,8 @@ if [[ "$MODE" == "wss" ]]; then
     PUBLIC_URL="wss://$DOMAIN"
 else
     BIND_ADDR="0.0.0.0"
-    LAN_IP=$(hostname -I | awk '{print $1}')
+    LAN_IP="$(hostname -I | awk '{print $1}')"
+    LAN_IP="${LAN_IP:-127.0.0.1}"
     PUBLIC_URL="ws://$LAN_IP:$PORT"
 fi
 

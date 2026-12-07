@@ -101,56 +101,8 @@ export DEBIAN_FRONTEND=noninteractive
 install_dotnet_sdk
 
 PUBLISH_DIR="$(mktemp -d /tmp/jkcnsl-cache-publish.XXXXXX)"
-trap 'rm -rf "$PUBLISH_DIR"' EXIT
-dotnet publish "$PROJECT_CSPROJ" \
-    -c Release -r linux-x64 \
-    --self-contained true \
-    /p:PublishSingleFile=true \
-    /p:IncludeNativeLibrariesForSelfExtract=true \
-    -o "$PUBLISH_DIR"
-echo "      ビルド完了"
+NEED_ROLLBACK=0
 
-# --- 3. サービス停止・今の版を退避 ---
-echo "[3/5] サービス停止・現在の版を退避中..."
-systemctl stop "$SERVICE"
-rm -rf "$BACKUP_DIR"
-install -d -o root -g root -m 700 "$BACKUP_DIR"
-if [ -f "$APP_DIR/jkcnsl-cache" ]; then
-    cp -p "$APP_DIR/jkcnsl-cache" "$BACKUP_DIR/jkcnsl-cache"
-fi
-if [ -d "$APP_DIR/wwwroot" ]; then
-    cp -rp "$APP_DIR/wwwroot" "$BACKUP_DIR/wwwroot"
-fi
-if [ -f /etc/systemd/system/jkcnsl-cache.service ]; then
-    cp -p /etc/systemd/system/jkcnsl-cache.service "$BACKUP_DIR/jkcnsl-cache.service"
-fi
-
-# --- 4. 差し替え ---
-echo "[4/5] バイナリ差し替え中..."
-# 本体・wwwroot は root 所有（サービスからは書き換えられない）。
-# 以前の版は全体を jkcnsl 所有にしていたので、ここで所有者をそろえ直す
-chown root:root "$APP_DIR"
-chmod 755 "$APP_DIR"
-install -o root -g root -m 755 "$PUBLISH_DIR/jkcnsl-cache" "$APP_DIR/jkcnsl-cache"
-if [ -d "$PUBLISH_DIR/wwwroot" ]; then
-    rm -rf "$APP_DIR/wwwroot"
-    cp -r "$PUBLISH_DIR/wwwroot" "$APP_DIR/wwwroot"
-    chown -R root:root "$APP_DIR/wwwroot"
-    chmod -R u=rwX,go=rX "$APP_DIR/wwwroot"
-fi
-if [ -f "$APP_DIR/appsettings.json" ]; then
-    chown root:"$SERVICE_USER" "$APP_DIR/appsettings.json"
-    chmod 640 "$APP_DIR/appsettings.json"
-fi
-install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$APP_DIR/local" "$APP_DIR/.extract"
-chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/local" "$APP_DIR/.extract"
-if [ -n "$DEPLOY_DIR" ]; then
-    install -o root -g root -m 644 "$DEPLOY_DIR/jkcnsl-cache.service" /etc/systemd/system/jkcnsl-cache.service
-fi
-systemctl daemon-reload
-echo "      appsettings.json と local/ はそのまま保持します"
-
-# --- 5. サービス起動・確認 ---
 # Restart=always のため、起動直後に落ちても is-active は active に見えることがある。
 # 一定時間待って、同じプロセス（MainPID）のまま動き続けているかで判定する
 service_stays_up() {
@@ -192,13 +144,74 @@ rollback() {
     fi
 }
 
+cleanup() {
+    local rc=$?
+    rm -rf "$PUBLISH_DIR"
+    if [[ "$rc" -ne 0 && "$NEED_ROLLBACK" -eq 1 ]]; then
+        NEED_ROLLBACK=0
+        rollback
+    fi
+}
+trap cleanup EXIT
+dotnet publish "$PROJECT_CSPROJ" \
+    -c Release -r linux-x64 \
+    --self-contained true \
+    /p:PublishSingleFile=true \
+    /p:IncludeNativeLibrariesForSelfExtract=true \
+    -o "$PUBLISH_DIR"
+echo "      ビルド完了"
+
+# --- 3. サービス停止・今の版を退避 ---
+echo "[3/5] サービス停止・現在の版を退避中..."
+systemctl stop "$SERVICE"
+rm -rf "$BACKUP_DIR"
+install -d -o root -g root -m 700 "$BACKUP_DIR"
+if [ -f "$APP_DIR/jkcnsl-cache" ]; then
+    cp -p "$APP_DIR/jkcnsl-cache" "$BACKUP_DIR/jkcnsl-cache"
+fi
+if [ -d "$APP_DIR/wwwroot" ]; then
+    cp -rp "$APP_DIR/wwwroot" "$BACKUP_DIR/wwwroot"
+fi
+if [ -f /etc/systemd/system/jkcnsl-cache.service ]; then
+    cp -p /etc/systemd/system/jkcnsl-cache.service "$BACKUP_DIR/jkcnsl-cache.service"
+fi
+NEED_ROLLBACK=1
+
+# --- 4. 差し替え ---
+echo "[4/5] バイナリ差し替え中..."
+# 本体・wwwroot は root 所有（サービスからは書き換えられない）。
+# 以前の版は全体を jkcnsl 所有にしていたので、ここで所有者をそろえ直す
+chown root:root "$APP_DIR"
+chmod 755 "$APP_DIR"
+install -o root -g root -m 755 "$PUBLISH_DIR/jkcnsl-cache" "$APP_DIR/jkcnsl-cache"
+if [ -d "$PUBLISH_DIR/wwwroot" ]; then
+    rm -rf "$APP_DIR/wwwroot"
+    cp -r "$PUBLISH_DIR/wwwroot" "$APP_DIR/wwwroot"
+    chown -R root:root "$APP_DIR/wwwroot"
+    chmod -R u=rwX,go=rX "$APP_DIR/wwwroot"
+fi
+if [ -f "$APP_DIR/appsettings.json" ]; then
+    chown root:"$SERVICE_USER" "$APP_DIR/appsettings.json"
+    chmod 640 "$APP_DIR/appsettings.json"
+fi
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 750 "$APP_DIR/local" "$APP_DIR/.extract"
+chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/local" "$APP_DIR/.extract"
+if [ -n "$DEPLOY_DIR" ]; then
+    install -o root -g root -m 644 "$DEPLOY_DIR/jkcnsl-cache.service" /etc/systemd/system/jkcnsl-cache.service
+fi
+systemctl daemon-reload
+echo "      appsettings.json と local/ はそのまま保持します"
+
+# --- 5. サービス起動・確認 ---
 echo "[5/5] サービス起動中（${STARTUP_CHECK_SECONDS} 秒ほど様子を見ます）..."
 systemctl start "$SERVICE" || true
 if service_stays_up; then
+    NEED_ROLLBACK=0
     echo "      起動確認 OK"
 else
     echo "エラー: 新しい版が起動しないか、起動直後に停止しました" >&2
     journalctl -u "$SERVICE" -n 30 --no-pager || true
+    NEED_ROLLBACK=0
     rollback
     exit 1
 fi
