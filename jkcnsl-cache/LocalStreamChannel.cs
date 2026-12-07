@@ -133,9 +133,11 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
             _localClients.TryRemove(client.Id, out _);
             lease?.Dispose();
             client.Complete();
-            await sessionCts.CancelAsync();
-            // close の応答を待たない（応答しないクライアントでこのセッションが終わらなくなるのを防ぐ）
+            // close の応答を待たない（応答しないクライアントでこのセッションが終わらなくなるのを防ぐ）。
+            // cancel より先に送る: 受信待ちの ReceiveAsync をキャンセルすると WebSocket が Aborted になり、
+            // close フレームを送れずにクライアントからは異常切断（1006）に見えてしまう
             await CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
+            await sessionCts.CancelAsync();
             try { await Task.WhenAll(sendTask, receiveTask); } catch { }
         }
     }
