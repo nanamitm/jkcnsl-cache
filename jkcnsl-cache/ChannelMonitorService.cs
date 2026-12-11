@@ -62,7 +62,7 @@ public class ChannelMonitorService : IHostedService
                 // 古い fallbackSinceUtc によって即時再起動されるのを防ぐ。
                 if (isScheduled) { _lastWatchdogRestartAt[channel] = now; continue; }
                 // 配信なし確認インターバル等の意図的な待機中は再起動しない（_noStreamCheckInterval を守るため）
-                if (isIntentionalWait) continue;
+                if (isIntentionalWait) { _lastWatchdogRestartAt[channel] = now; continue; }
                 if (now - since < _fallbackStuckThreshold) continue;
                 if (_lastWatchdogRestartAt.TryGetValue(channel, out var lastRestart) &&
                     now - lastRestart < _fallbackStuckThreshold) continue;

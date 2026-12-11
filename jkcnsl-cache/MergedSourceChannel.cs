@@ -246,6 +246,22 @@ public sealed class MergedSourceChannel : UpstreamChannelBase
                     }
                 }
             }
+            else if (root.ValueKind == JsonValueKind.Array && source == RefugeSource)
+            {
+                lock (_lock)
+                {
+                    foreach (var item in root.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.Object && GetRefugeControlKind(item) is { } kind)
+                        {
+                            using var itemMs = new MemoryStream();
+                            using (var itemWriter = new Utf8JsonWriter(itemMs))
+                                WriteItem(itemWriter, source, from, item);
+                            StoreRefugeControlMessage(kind, itemMs.ToArray());
+                        }
+                    }
+                }
+            }
             return output;
         }
         catch (JsonException)

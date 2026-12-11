@@ -486,16 +486,21 @@ public class ChannelManager
         return channel?.Force ?? 0;
     }
 
+    private static bool IsSharedUpstreamAliasTarget(string? upstreamValue)
+    {
+        if (string.IsNullOrEmpty(upstreamValue)) return false;
+        if (upstreamValue.StartsWith("ws://", StringComparison.OrdinalIgnoreCase) ||
+            upstreamValue.StartsWith("wss://", StringComparison.OrdinalIgnoreCase))
+            return true;
+        // "nicovideo:" (非公式検索) や "5ch:" / "merged:" / "localstream:" はチャンネルごとに別上流
+        return upstreamValue.StartsWith("nicovideo:", StringComparison.Ordinal) &&
+               upstreamValue.Length > "nicovideo:".Length;
+    }
+
     private int GetViewerCount(string canonical, string? upstreamValue, UpstreamChannelBase channel)
     {
-        if (IsLocalStreamValue(upstreamValue))
-            return channel.ViewerCount;
-
-        // 同じ上流を持つエイリアスチャンネル（ch2646436 等）のクライアントも合算する。
-        // _channelsByUpstreamValue はチャンネル作成時に登録済みのため、_channels 全体を
-        // 毎回スキャンせず、同一上流のチャンネルキーだけを参照する。
-        if (string.IsNullOrEmpty(upstreamValue) ||
-            !_channelsByUpstreamValue.TryGetValue(upstreamValue, out var aliasKeys))
+        if (!IsSharedUpstreamAliasTarget(upstreamValue) ||
+            !_channelsByUpstreamValue.TryGetValue(upstreamValue!, out var aliasKeys))
             return channel.ViewerCount;
 
         var total = 0;
@@ -562,9 +567,12 @@ public class ChannelManager
     private UpstreamChannelBase GetOrCreateChannel(string channel, string upstreamValue) =>
         _channels.GetOrAdd(channel, _ =>
         {
-            _channelsByUpstreamValue
-                .GetOrAdd(upstreamValue, _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal))
-                [channel] = 0;
+            if (IsSharedUpstreamAliasTarget(upstreamValue))
+            {
+                _channelsByUpstreamValue
+                    .GetOrAdd(upstreamValue, _ => new ConcurrentDictionary<string, byte>(StringComparer.Ordinal))
+                    [channel] = 0;
+            }
 
             UpstreamChannelBase ch;
             if (upstreamValue == MergedValue && TryGetMergedSources(channel, out var threadId, out var refugeKey, out var nichanKey))
