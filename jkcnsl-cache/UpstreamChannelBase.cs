@@ -242,31 +242,33 @@ public abstract class UpstreamChannelBase
     public virtual async Task AddClientAndWaitAsync(WebSocket ws, CancellationToken ct)
     {
         var id = Guid.NewGuid();
-        var initialMessages = GetInitialMessages();
-        var hasInitial = initialMessages.Count > 0;
-        var sendLock = new SemaphoreSlim(hasInitial ? 0 : 1, 1);
+        // 送信ロックを取った状態（初期カウント0）で登録してから履歴を取り出す。
+        // 登録前に取り出すと、その間に届いたメッセージが履歴にもブロードキャストにも乗らずに欠ける。
+        // 登録後に届いた分はロック待ちになり、履歴の送信が終わってから届くので順序も保たれる
+        var sendLock = new SemaphoreSlim(0, 1);
         _clientSendLocks[id] = sendLock;
         _clients[id] = ws;
 
-        // 接続直後に送る履歴など（初期カウント0で開始し、送信完了までライブ配信を待機させる）
-        if (hasInitial)
+        // 接続直後に送る履歴など
+        try
         {
-            using var sendCts = CreateInitialSendTimeout(ct);
-            try
+            var initialMessages = GetInitialMessages();
+            if (initialMessages.Count > 0)
             {
+                using var sendCts = CreateInitialSendTimeout(ct);
                 foreach (var message in initialMessages)
                     await ws.SendAsync(message, WebSocketMessageType.Text, true, sendCts.Token);
             }
-            catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or InvalidOperationException)
-            {
-                _clients.TryRemove(id, out _);
-                _clientSendLocks.TryRemove(id, out _);
-                return;
-            }
-            finally
-            {
-                sendLock.Release();
-            }
+        }
+        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or InvalidOperationException)
+        {
+            _clients.TryRemove(id, out _);
+            _clientSendLocks.TryRemove(id, out _);
+            return;
+        }
+        finally
+        {
+            sendLock.Release();
         }
 
         var buf = new byte[256];
