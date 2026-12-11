@@ -36,10 +36,14 @@ public sealed class LogBroadcaster
             _subscribers.Add(ch.Writer);
         }
 
-        foreach (var e in backlog) yield return e;
-
         try
         {
+            foreach (var e in backlog)
+            {
+                ct.ThrowIfCancellationRequested();
+                yield return e;
+            }
+
             await foreach (var e in ch.Reader.ReadAllAsync(ct))
                 yield return e;
         }

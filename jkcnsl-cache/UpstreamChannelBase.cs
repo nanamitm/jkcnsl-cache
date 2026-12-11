@@ -122,24 +122,28 @@ public abstract class UpstreamChannelBase
     protected void ResetReconnectBackoff() =>
         Interlocked.Exchange(ref _reconnectDelaySec, 10);
 
-    protected Task<ReadOnlyMemory<byte>> PostLocalFallbackCommentAsync(
+    protected async Task<ReadOnlyMemory<byte>> PostLocalFallbackCommentAsync(
         ReadOnlyMemory<byte> json, string? localUserId, int maxCommentLength, CancellationToken ct)
     {
         try
         {
             using var doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("type", out var typeElement) ||
+                typeElement.ValueKind != JsonValueKind.String ||
                 typeElement.GetString() != "postComment" ||
-                !doc.RootElement.TryGetProperty("data", out var data))
-                return Task.FromResult<ReadOnlyMemory<byte>>(Error("INVALID_REQUEST"));
+                !doc.RootElement.TryGetProperty("data", out var data) ||
+                data.ValueKind != JsonValueKind.Object)
+                return Error("INVALID_REQUEST");
 
-            var text = data.TryGetProperty("text", out var textElement)
+            if (data.TryGetProperty("text", out var textElement) && textElement.ValueKind != JsonValueKind.String)
+                return Error("INVALID_REQUEST");
+            var text = data.TryGetProperty("text", out textElement)
                 ? NormalizeComment(textElement.GetString() ?? "")
                 : "";
             if (string.IsNullOrWhiteSpace(text))
-                return Task.FromResult<ReadOnlyMemory<byte>>(Error("EMPTY_COMMENT"));
+                return Error("EMPTY_COMMENT");
             if (text.Length > maxCommentLength)
-                return Task.FromResult<ReadOnlyMemory<byte>>(Error("COMMENT_TOO_LONG"));
+                return Error("COMMENT_TOO_LONG");
 
             var no = Interlocked.Increment(ref _fallbackNextNo);
             var vpos = data.TryGetProperty("vpos", out var vposElement) && vposElement.TryGetInt32(out var parsedVpos)
@@ -149,7 +153,8 @@ public abstract class UpstreamChannelBase
             var now = DateTimeOffset.UtcNow;
             var userId = NormalizeLocalUserId(localUserId ?? "");
             if (string.IsNullOrEmpty(userId) &&
-                data.TryGetProperty("localUserId", out var userIdElement))
+                data.TryGetProperty("localUserId", out var userIdElement) &&
+                userIdElement.ValueKind == JsonValueKind.String)
                 userId = NormalizeLocalUserId(userIdElement.GetString() ?? "");
             if (string.IsNullOrEmpty(userId))
                 userId = $"local-{Random.Shared.NextInt64(0x100000000L):x8}";
@@ -158,14 +163,14 @@ public abstract class UpstreamChannelBase
                 "[{Channel}] fallbackコメント投稿: attempt={Attempt} no={No} vpos={Vpos} userId={UserId} textLength={TextLength}",
                 _channel, CurrentConnectionAttemptId, no, vpos, userId, text.Length);
             RecordComment(no);
-            _ = BroadcastAsync(chatJson);
-            return Task.FromResult<ReadOnlyMemory<byte>>(Encoding.UTF8.GetBytes(
-                "{\"type\":\"postCommentResult\",\"data\":{\"status\":\"ok\",\"no\":" + no + "}}"));
+            await BroadcastAsync(chatJson);
+            return Encoding.UTF8.GetBytes(
+                "{\"type\":\"postCommentResult\",\"data\":{\"status\":\"ok\",\"no\":" + no + "}}");
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "[{Channel}] fallback localstream 投稿処理に失敗しました", _channel);
-            return Task.FromResult<ReadOnlyMemory<byte>>(Error("INTERNAL_ERROR"));
+            return Error("INTERNAL_ERROR");
         }
     }
 
@@ -237,33 +242,33 @@ public abstract class UpstreamChannelBase
     public virtual async Task AddClientAndWaitAsync(WebSocket ws, CancellationToken ct)
     {
         var id = Guid.NewGuid();
-        var sendLock = new SemaphoreSlim(1, 1);
+        // 送信ロックを取った状態（初期カウント0）で登録してから履歴を取り出す。
+        // 登録前に取り出すと、その間に届いたメッセージが履歴にもブロードキャストにも乗らずに欠ける。
+        // 登録後に届いた分はロック待ちになり、履歴の送信が終わってから届くので順序も保たれる
+        var sendLock = new SemaphoreSlim(0, 1);
         _clientSendLocks[id] = sendLock;
         _clients[id] = ws;
 
-        // 接続直後に送る履歴など（ブロードキャストと混ざらないよう送信ロックを取って送る）
-        var initialMessages = GetInitialMessages();
-        if (initialMessages.Count > 0)
+        // 接続直後に送る履歴など
+        try
         {
-            using var sendCts = CreateInitialSendTimeout(ct);
-            var locked = false;
-            try
+            var initialMessages = GetInitialMessages();
+            if (initialMessages.Count > 0)
             {
-                await sendLock.WaitAsync(sendCts.Token);
-                locked = true;
+                using var sendCts = CreateInitialSendTimeout(ct);
                 foreach (var message in initialMessages)
                     await ws.SendAsync(message, WebSocketMessageType.Text, true, sendCts.Token);
             }
-            catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or InvalidOperationException)
-            {
-                _clients.TryRemove(id, out _);
-                _clientSendLocks.TryRemove(id, out _);
-                return;
-            }
-            finally
-            {
-                if (locked) sendLock.Release();
-            }
+        }
+        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or InvalidOperationException)
+        {
+            _clients.TryRemove(id, out _);
+            _clientSendLocks.TryRemove(id, out _);
+            return;
+        }
+        finally
+        {
+            sendLock.Release();
         }
 
         var buf = new byte[256];
