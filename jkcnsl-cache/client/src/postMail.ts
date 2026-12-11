@@ -85,8 +85,8 @@ export function parsePostMail(mail: string) {
   for (const p of mail.toLowerCase().split(/\s+/).filter(Boolean)) {
     if (p.startsWith('#') && /^#[0-9a-f]{6}$/.test(p)) { color = p; continue }
     if (POST_COLOR_COMMANDS.has(p)) { color = p; continue }
-    if (p === 'big' || p === 'small') { size = p; continue }
-    if (p === 'ue' || p === 'shita')  { position = p; continue }
+    if (p === 'big' || p === 'small' || p === 'medium') { size = p; continue }
+    if (p === 'ue' || p === 'shita' || p === 'naka')  { position = p; continue }
   }
   return { color, size, position }
 }

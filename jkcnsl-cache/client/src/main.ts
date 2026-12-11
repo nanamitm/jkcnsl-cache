@@ -409,7 +409,7 @@ app.innerHTML = `
       <div id="program-banner"></div>
       <div id="stage-info"></div>
       <button id="connection-action-btn" type="button" hidden>切断</button>
-      <div id="settings-btn" title="設定">⚙</div>
+      <button id="settings-btn" title="設定" type="button">⚙</button>
       <div id="settings-panel" hidden>
         <div class="settings-row">
           <span>透過率</span>
@@ -796,7 +796,7 @@ function applySession(userSession: string, mfaTrustedDeviceToken?: string, email
   cookieStatus.className = 'cookie-ok'
   loginBtn.textContent = 'ログアウト'
   updatePostArea()
-  if (selectedChannel) connectWatchWs(selectedChannel)
+  if (selectedChannel && !manualDisconnected) connectWatchWs(selectedChannel)
 }
 
 function doLogout() {
@@ -820,6 +820,7 @@ function doLogout() {
 }
 
 async function doLogin() {
+  if (userCookie || loginBtn.hasAttribute('disabled')) return
   const email = loginEmail.value.trim()
   const password = loginPassword.value
   if (!email || !password) return
@@ -858,6 +859,7 @@ async function doLogin() {
 }
 
 async function doMfa() {
+  if (otpBtn.hasAttribute('disabled')) return
   const otp = otpInput.value.trim()
   if (!otp || !pendingMfaToken) return
   otpBtn.textContent = '送信中…'
@@ -930,6 +932,8 @@ async function fetchStatus() {
     const res = await fetch('/api/status')
     const data: StatusResponse = await res.json()
     channels = mergeStatusChannels(data.channels)
+  renderScheduleChannelOptions()
+  renderSidebarChannelOptions()
     renderChannelList()
     updateProgramBanner()
     updateStageInfo()
@@ -938,8 +942,6 @@ async function fetchStatus() {
 
 function mergeStatusChannels(nextChannels: ChannelInfo[]) {
   const merged = nextChannels.map(ch => applyStreamStateToChannel(ch))
-  renderScheduleChannelOptions()
-  renderSidebarChannelOptions()
   return merged
 }
 
@@ -1158,7 +1160,8 @@ function renderChannelList(force = false) {
 }
 
 function updateChannelListItems() {
-  if (chListEl.children.length === 0) return false
+  const items = chListEl.querySelectorAll<HTMLElement>('[data-channel-video]')
+  if (items.length === 0) return false
 
   const channelsByVideo = new Map(channels.map(channel => [channel.video, channel]))
   let missing = false
@@ -1190,8 +1193,6 @@ function updateChannelListItems() {
     updateSourceListItem(el, source, channel.program ?? null)
   })
 
-  if (missing && !channelListPointerInside)
-    renderChannelList(true)
   return !missing
 }
 
@@ -1804,27 +1805,49 @@ function connectWs(video: string) {
   }
 }
 
+let watchReconnectTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearWatchReconnectTimer() {
+  if (watchReconnectTimer !== null) {
+    clearTimeout(watchReconnectTimer)
+    watchReconnectTimer = null
+  }
+}
+
+function canPostToSelectedSource(): boolean {
+  if (!selectedChannel) return false
+  const found = findSourceByKey(selectedChannel)
+  if (found) {
+    const src = found.source
+    if (!src.commentable) return false
+    return !src.requiresAuth || Boolean(userCookie)
+  }
+  return Boolean(userCookie) || isSelectedAccountlessPostSource()
+}
+
 function connectWatchWs(video: string) {
   const epoch = connectionEpoch
-  watchWs?.close()
+  clearWatchReconnectTimer()
+  const prev = watchWs
   watchWs = null
+  prev?.close()
   clearWatchKeepSeatTimer()
   vposBaseTime = null
   ownPosts.clear()
-  const accountlessPost = isSelectedAccountlessPostSource()
-  if (!selectedChannel || (!userCookie && !accountlessPost)) return
+  if (!selectedChannel || manualDisconnected || !canPostToSelectedSource()) return
   const source = findSourceByKey(video)
-  watchWs = new WebSocket(toWebSocketUrl(source?.source.watchUrl ?? `/watch/${video}`))
-  watchWs.onopen = () => {
-    if (selectedChannel !== video || epoch !== connectionEpoch) return
+  const socket = new WebSocket(toWebSocketUrl(source?.source.watchUrl ?? `/watch/${video}`))
+  watchWs = socket
+  socket.onopen = () => {
+    if (watchWs !== socket || selectedChannel !== video || epoch !== connectionEpoch) return
     const data: { room: { commentable: boolean }; cookie?: string } = { room: { commentable: true } }
     if (userCookie) data.cookie = userCookie
-    watchWs!.send(JSON.stringify({
+    socket.send(JSON.stringify({
       data
     }))
   }
-  watchWs.onmessage = (e) => {
-    if (selectedChannel !== video || epoch !== connectionEpoch) return
+  socket.onmessage = (e) => {
+    if (watchWs !== socket || selectedChannel !== video || epoch !== connectionEpoch) return
     try {
       const obj = JSON.parse(e.data)
       if (obj.type === 'seat')
@@ -1832,8 +1855,9 @@ function connectWatchWs(video: string) {
       if (obj.type === 'room' && obj.data?.vposBaseTime)
         vposBaseTime = new Date(obj.data.vposBaseTime).getTime()
       if (obj.type === 'postCommentResult') {
-        ownPosts.applyResult(obj.data?.status === undefined || obj.data?.status === 'ok', obj.data?.no, Date.now())
-        setStatus('投稿完了')
+        const ok = obj.data?.status === undefined || obj.data?.status === 'ok'
+        ownPosts.applyResult(ok, obj.data?.no, Date.now())
+        setStatus(ok ? '投稿完了' : '投稿失敗: ' + (obj.data?.status ?? '不明'))
       }
       if (obj.type === 'error') {
         ownPosts.applyResult(false, undefined, Date.now())
@@ -1841,10 +1865,17 @@ function connectWatchWs(video: string) {
       }
     } catch { /* ignore */ }
   }
-  watchWs.onclose = () => {
+  socket.onclose = () => {
+    if (watchWs !== socket) return
+    watchWs = null
     clearWatchKeepSeatTimer()
-    if (selectedChannel === video && epoch === connectionEpoch && !manualDisconnected)
-      setTimeout(() => { if (selectedChannel === video && epoch === connectionEpoch) connectWatchWs(video) }, 10000)
+    if (selectedChannel === video && epoch === connectionEpoch && !manualDisconnected && canPostToSelectedSource()) {
+      clearWatchReconnectTimer()
+      watchReconnectTimer = setTimeout(() => {
+        watchReconnectTimer = null
+        if (selectedChannel === video && epoch === connectionEpoch && !manualDisconnected) connectWatchWs(video)
+      }, 10000)
+    }
   }
 }
 
@@ -1853,6 +1884,7 @@ function disconnectSelectedChannel() {
   manualDisconnected = true
   connectionEpoch++
   reconnectAt = 0
+  clearWatchReconnectTimer()
   clearWatchKeepSeatTimer()
   ws?.close()
   watchWs?.close()
@@ -2045,7 +2077,7 @@ function applyNichanFilterToLog() {
 
 // ─── Post comment ───────────────────────────────────────────────────────────
 function updatePostArea() {
-  postArea.hidden = !(selectedChannel && !manualDisconnected && (userCookie || isSelectedAccountlessPostSource()))
+  postArea.hidden = !(selectedChannel && !manualDisconnected && canPostToSelectedSource())
 }
 
 function toWebSocketUrl(pathOrUrl: string) {
@@ -2069,9 +2101,10 @@ function setCommandPart(kind: 'color' | 'position' | 'size', value: string) {
   postText.focus()
 }
 
-function savePostMail() {
+function savePostMail(rewriteInput = true) {
   savedPostMail = compactPostMail(postMail.value)
-  postMail.value = savedPostMail
+  if (rewriteInput)
+    postMail.value = savedPostMail
   localStorage.setItem(LS_POST_MAIL, savedPostMail)
   updateCommandToggleState()
 }
@@ -2195,7 +2228,11 @@ postMail.addEventListener('focus', () => {
   updateCommandPaletteActive()
 })
 postMail.addEventListener('input', () => {
-  savePostMail()
+  savePostMail(false)
+  updateCommandPaletteActive()
+})
+postMail.addEventListener('blur', () => {
+  savePostMail(true)
   updateCommandPaletteActive()
 })
 postMail.addEventListener('blur', () => savePostMail())

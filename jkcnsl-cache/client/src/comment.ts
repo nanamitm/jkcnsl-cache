@@ -20,26 +20,32 @@ export function parseMail(mail: string | undefined): CommentStyle {
 
   for (const p of parts) {
     if (p.startsWith('#') && /^#[0-9a-f]{6}$/.test(p)) { color = p; continue }
-    if (COLOR_MAP[p]) { color = COLOR_MAP[p]; continue }
-    if (p === 'ue') { position = 'ue'; continue }
-    if (p === 'shita') { position = 'shita'; continue }
-    if (p === 'big') { size = 'big'; continue }
-    if (p === 'small') { size = 'small'; continue }
+    if (Object.hasOwn(COLOR_MAP, p)) { color = COLOR_MAP[p]; continue }
+    if (p === 'ue' || p === 'shita' || p === 'naka') { position = p; continue }
+    if (p === 'big' || p === 'small' || p === 'medium') { size = p; continue }
   }
   return { color, position, size }
 }
 
 export class FixedCommentSlots {
-  private slots: (string | null)[]
-  constructor(max = 8) { this.slots = new Array(max).fill(null) }
+  private slots: number[]
+  constructor(max = 8) { this.slots = new Array(max).fill(0) }
 
   allocate(): number {
-    const i = this.slots.indexOf(null)
-    if (i >= 0) { this.slots[i] = 'used'; return i }
-    this.slots[0] = 'used'; return 0
+    const i = this.slots.indexOf(0)
+    if (i >= 0) { this.slots[i] = 1; return i }
+    let best = 0
+    for (let j = 1; j < this.slots.length; j++) {
+      if (this.slots[j] < this.slots[best]) best = j
+    }
+    this.slots[best]++
+    return best
   }
 
-  free(i: number) { this.slots[i] = null }
+  free(i: number) {
+    if (i >= 0 && i < this.slots.length)
+      this.slots[i] = Math.max(0, this.slots[i] - 1)
+  }
 }
 
 export function fontSizePx(size: CommentStyle['size'], baseH: number): number {

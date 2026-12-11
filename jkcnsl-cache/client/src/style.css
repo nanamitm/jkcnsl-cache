@@ -103,6 +103,7 @@
 }
 
 :root[data-theme="white"] {
+  --color-scheme: light;
   --app-bg: #f6f3fb;
   --panel-bg: #edf3fb;
   --panel-bg-2: #f7f5ff;
@@ -133,6 +134,7 @@
 }
 
 :root[data-theme="cream"] {
+  --color-scheme: light;
   --app-bg: #fff7f0;
   --panel-bg: #fff1e4;
   --panel-bg-2: #fff8f1;
@@ -593,7 +595,7 @@ body {
   color: var(--text-panel);
   font-size: 11px;
   cursor: pointer;
-  color-scheme: dark;
+  color-scheme: var(--color-scheme, dark);
 }
 #schedule-date-input:focus {
   outline: none;

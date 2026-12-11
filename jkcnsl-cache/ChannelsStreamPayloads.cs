@@ -52,11 +52,14 @@ public static class ChannelsStreamPayloads
             scheduledStartUtc,
             status,
             statusText,
-            Commentable(sourceType),
+            // 統合（merged）は表示上の種別は持たないが、投稿は避難所へ転送されるので投稿可・ログイン不要として返す
+            Commentable(sourceType) || type == MergedDisplayType,
             !isLocalFallback && RequiresAuth(sourceType),
             $"/watch/{key}",
             $"/comment/{key}");
     }
+
+    private const string MergedDisplayType = "統合";
 
     private static string SourceTypeFromDisplayType(string type, string defaultSourceType) => type switch
     {
