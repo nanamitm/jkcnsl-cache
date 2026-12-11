@@ -121,9 +121,11 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
 
         var client = new LocalClient(Guid.NewGuid(), ws, _queueLimit, _dropDisconnectStreak,
             _dropStreakReset, GetDownstreamThreadId(requestedChannel), _metrics);
+        // 履歴の取り出しと登録を同じロック内で行い、その間に AddHistory された分の取りこぼしを防ぐ
+        // （Monitor は再入可能なので GetHistorySnapshot 内の lock もそのまま通る）
         lock (_historyLock)
         {
-            foreach (var message in _history)
+            foreach (var message in GetHistorySnapshot())
                 client.Enqueue(message);
             _localClients[client.Id] = client;
         }
