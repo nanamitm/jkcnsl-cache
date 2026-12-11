@@ -18,7 +18,7 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
     private volatile string? _currentLvId;
     private volatile string? _scheduledLvId;
     private volatile bool _isScheduled;
-    private DateTimeOffset? _scheduledStartUtc;
+    private long _scheduledStartUtcTicks; // 0 = null, >0 = UTC Ticks
     private volatile string? _failedNonOfficialLvId;
     private volatile bool _isRetryWaiting;
     private volatile string _fallbackReason = "initial";
@@ -34,7 +34,16 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
         !string.IsNullOrEmpty(_currentLvId) ? _currentLvId :
         !string.IsNullOrEmpty(_lvId) ? _lvId : null;
     public override bool IsScheduled => _isScheduled;
-    public override DateTimeOffset? ScheduledStartUtc => _scheduledStartUtc;
+    public override DateTimeOffset? ScheduledStartUtc
+    {
+        get
+        {
+            var ticks = Interlocked.Read(ref _scheduledStartUtcTicks);
+            return ticks > 0 ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
+        }
+    }
+    private void SetScheduledStartUtc(DateTimeOffset? value) =>
+        Interlocked.Exchange(ref _scheduledStartUtcTicks, value?.UtcTicks ?? 0);
     // 配信なし確認インターバル中（watch_page_unavailable）または非公式検索バッチ待ちは意図的な待機
     public override bool IsIntentionalFallbackWait => _isRetryWaiting;
     public override DateTimeOffset? VposBaseTime
@@ -154,8 +163,8 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
             if (result.IsReserved)
             {
                 _scheduledLvId = result.LvId;
-                _scheduledStartUtc = result.ScheduledStartUtc.HasValue
-                    ? (DateTimeOffset?)result.ScheduledStartUtc.Value : null;
+                SetScheduledStartUtc(result.ScheduledStartUtc.HasValue
+                    ? (DateTimeOffset?)result.ScheduledStartUtc.Value : null);
                 _isScheduled = true;
                 _isRetryWaiting = false;
                 _logger.LogDebug("[{Channel}] 配信予定 {Time} JST - 次の検索まで待機",
@@ -164,7 +173,7 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
                 return;
             }
             _scheduledLvId = null;
-            _scheduledStartUtc = null;
+            SetScheduledStartUtc(null);
             _isScheduled = false;
             _isRetryWaiting = false;
             _logger.LogInformation("[{Channel}] 非公式配信にフォールバック: {LvId}", _channel, result.LvId);
@@ -192,8 +201,8 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
                     if (result.IsReserved)
                     {
                         _scheduledLvId = result.LvId;
-                        _scheduledStartUtc = result.ScheduledStartUtc.HasValue
-                            ? (DateTimeOffset?)result.ScheduledStartUtc.Value : null;
+                        SetScheduledStartUtc(result.ScheduledStartUtc.HasValue
+                            ? (DateTimeOffset?)result.ScheduledStartUtc.Value : null);
                         _isScheduled = true;
                         _isRetryWaiting = false;
                         _logger.LogDebug("[{Channel}] 非公式配信の短時間再検索で配信予定を検出: {LvId}", _channel, result.LvId);
@@ -207,7 +216,7 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
                         activeLvId = result.LvId;
                         _failedNonOfficialLvId = null;
                         _scheduledLvId = null;
-                        _scheduledStartUtc = null;
+                        SetScheduledStartUtc(null);
                         _isScheduled = false;
                         _isRetryWaiting = false;
                         break;
@@ -220,7 +229,7 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
                 if (webSocketUrl == null)
                 {
                     _scheduledLvId = _failedNonOfficialLvId;
-                    _scheduledStartUtc = null;
+                    SetScheduledStartUtc(null);
                     _isScheduled = false;
                     _isRetryWaiting = true;
                     SetFallbackState(true, "non_official_candidate_retry_exhausted");
@@ -254,7 +263,7 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
 
         _currentLvId = activeLvId;
         _scheduledLvId = null;
-        _scheduledStartUtc = null;
+        SetScheduledStartUtc(null);
         _isScheduled = false;
         _isRetryWaiting = false;
         SetFallbackState(false, "watch_websocket_connecting");
@@ -304,7 +313,8 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
                 // HTTP entryストリーム開始
                 if (entryTask == null && state.ViewUri != null)
                 {
-                    var entryUrl = $"{state.ViewUri}?at={state.NextAt}";
+                    var nextAt = string.IsNullOrEmpty(state.NextAt) ? "now" : state.NextAt;
+                    var entryUrl = $"{state.ViewUri}?at={nextAt}";
                     state.NextAt = null;
                     entryTask = FetchEntryStreamAsync(entryUrl, ct);
                 }
@@ -401,14 +411,10 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
                             if (chunkedEntry.segment != null)
                             {
                                 var segUri = chunkedEntry.segment.uri;
-                                if (segmentTask == null)
+                                if (segmentTask == null && segmentStream == null)
                                     segmentTask = FetchEntryStreamAsync(segUri, ct);
-                                else if (prefetchTask == null)
-                                {
-                                    prefetchStream?.Dispose();
-                                    prefetchStream = null;
+                                else if (prefetchTask == null && prefetchStream == null)
                                     prefetchTask = FetchEntryStreamAsync(segUri, ct);
-                                }
                             }
                             entryTask = ReadProtoBufChunkAsync(entryStream.Stream, msEntry, readBufEntry, ct);
                         }
@@ -436,14 +442,16 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
                             segmentStream.Dispose();
                             _logger.LogDebug("[{Channel}] segment ストリーム終端: attempt={Attempt} activeLvId={LvId}",
                                 _channel, CurrentConnectionAttemptId, state.ActiveLvId);
-                            // プリフェッチを引き継ぐ
+                            // プリフェッチを引き継ぐ（使用中バッファもスワップして競合を防ぐ）
                             segmentTask = prefetchTask;
                             segmentStream = prefetchStream;
+                            (msSegment, msPrefetch) = (msPrefetch, msSegment);
+                            (readBufSegment, readBufPrefetch) = (readBufPrefetch, readBufSegment);
                             prefetchTask = null;
                             prefetchStream = null;
                             if (segmentTask == null && segmentStream != null)
                             {
-                                chunkedMessage = ProtoBuf.Serializer.Deserialize<ChunkedMessage>(msPrefetch);
+                                chunkedMessage = ProtoBuf.Serializer.Deserialize<ChunkedMessage>(msSegment);
                                 segmentTask = ReadProtoBufChunkAsync(segmentStream.Stream, msSegment, readBufSegment, ct);
                             }
                         }
@@ -512,9 +520,12 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
                 _channel, CurrentConnectionAttemptId, activeLvId, _isRetryWaiting, IsLocalFallbackActive, firstCommentLogged);
             _currentLvId = null;
             _scheduledLvId = null;
-            _scheduledStartUtc = null;
+            SetScheduledStartUtc(null);
             _isScheduled = false;
             if (!_isRetryWaiting) SetFallbackState(true, "watch_session_ended");
+            DisposeLeaseTask(prefetchTask);
+            DisposeLeaseTask(segmentTask);
+            DisposeLeaseTask(entryTask);
             prefetchStream?.Dispose();
             segmentStream?.Dispose();
             entryStream?.Dispose();
@@ -749,6 +760,25 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
     }
 
     private sealed class EntryStream400Exception : Exception { }
+    private static void DisposeLeaseTask(Task? task)
+    {
+        if (task is not Task<HttpStreamLease> leaseTask) return;
+        if (leaseTask.IsCompletedSuccessfully)
+        {
+            leaseTask.Result.Dispose();
+        }
+        else
+        {
+            _ = leaseTask.ContinueWith(static t =>
+            {
+                if (t.IsCompletedSuccessfully)
+                    t.Result.Dispose();
+                else
+                    _ = t.Exception;
+            }, TaskScheduler.Default);
+        }
+    }
+
     private sealed class HttpStreamLease : IDisposable
     {
         public HttpResponseMessage Response { get; }
@@ -772,14 +802,15 @@ public sealed class NicovideoUpstreamChannel : UpstreamChannelBase
         ms.SetLength(0);
         // varint読み取り
         int shift = 0, len = 0;
+        bool terminated = false;
         while (shift < 35)
         {
             if (await s.ReadAsync(buf, 0, 1, ct) <= 0) return null;
             len |= (buf[0] & 0x7F) << shift;
-            if ((buf[0] & 0x80) == 0) break;
+            if ((buf[0] & 0x80) == 0) { terminated = true; break; }
             shift += 7;
         }
-        if (len <= 0 || len > MaxChunkSize) return null;
+        if (!terminated || len <= 0 || len > MaxChunkSize) return null;
 
         // 本体読み取り
         ms.SetLength(0);
