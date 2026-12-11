@@ -32,6 +32,14 @@ WatchWsClient::WatchWsClient(QObject *parent)
     });
 }
 
+WatchWsClient::~WatchWsClient() {
+    m_shouldConnect = false;
+    m_keepSeatTimer.stop();
+    m_reconnectTimer.stop();
+    m_ws.disconnect(this);
+    m_ws.abort();
+}
+
 void WatchWsClient::connectTo(const QString &serverBaseUrl,
                                const QString &channel,
                                const QString &userSession)

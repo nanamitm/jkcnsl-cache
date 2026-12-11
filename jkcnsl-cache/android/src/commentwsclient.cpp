@@ -32,6 +32,13 @@ void CommentWsClient::doConnect() {
     m_ws.open(req);
 }
 
+CommentWsClient::~CommentWsClient() {
+    m_shouldConnect = false;
+    m_reconnectTimer.stop();
+    m_ws.disconnect(this);
+    m_ws.abort();
+}
+
 void CommentWsClient::connectTo(const QString &serverBaseUrl, const QString &channel) {
     // abort() は disconnected を同期で出すので、先に再接続を止めておく
     m_shouldConnect = false;
@@ -50,6 +57,11 @@ void CommentWsClient::disconnectNow() {
     m_shouldConnect = false;
     m_reconnectTimer.stop();
     m_ws.close();
+    clearNichanThreads();
+    if (!m_channel.isEmpty()) {
+        m_channel.clear();
+        emit channelChanged();
+    }
 }
 
 void CommentWsClient::onConnected() {

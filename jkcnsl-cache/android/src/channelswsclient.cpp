@@ -25,7 +25,15 @@ QString ChannelsWsClient::buildWsUrl() const {
     return Protocol::webSocketUrl(m_baseUrl, QStringLiteral("/api/channels/ws"));
 }
 
+ChannelsWsClient::~ChannelsWsClient() {
+    m_shouldConnect = false;
+    m_reconnectTimer.stop();
+    m_ws.disconnect(this);
+    m_ws.abort();
+}
+
 void ChannelsWsClient::connectTo(const QString &serverBaseUrl) {
+    m_lastErrorText.clear();
     // abort() は disconnected を同期で出す。再接続を止めてから切らないと、onDisconnected が
     // 1 秒後の再接続を仕掛け、この後で開いた接続をそのタイマーが開き直してしまう
     m_shouldConnect = false;

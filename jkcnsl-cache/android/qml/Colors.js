@@ -24,33 +24,45 @@ function genreColor(code) {
     return map[code] || "#37474f"
 }
 
+function _mailTokens(mail) {
+    if (!mail) return []
+    return mail.toLowerCase().trim().split(/\s+/)
+}
+
 function mailColor(mail) {
-    if (!mail) return "#d0d8e8"
-    var m = mail.toLowerCase()
-    if (m.indexOf("red")    >= 0) return "#ef5350"
-    if (m.indexOf("blue")   >= 0) return "#42a5f5"
-    if (m.indexOf("green")  >= 0) return "#66bb6a"
-    if (m.indexOf("yellow") >= 0) return "#ffca28"
-    if (m.indexOf("orange") >= 0) return "#ffa726"
-    if (m.indexOf("pink")   >= 0) return "#f48fb1"
-    if (m.indexOf("purple") >= 0) return "#ce93d8"
-    if (m.indexOf("cyan")   >= 0) return "#4dd0e1"
-    if (m.indexOf("white")  >= 0) return "#ffffff"
-    return "#d0d8e8"
+    var tokens = _mailTokens(mail)
+    var colorMap = {
+        "red": "#ef5350", "blue": "#42a5f5", "green": "#66bb6a",
+        "yellow": "#ffca28", "orange": "#ffa726", "pink": "#f48fb1",
+        "purple": "#ce93d8", "cyan": "#4dd0e1", "white": "#ffffff",
+        "black": "#000000"
+    }
+    var result = "#d0d8e8"
+    for (var i = 0; i < tokens.length; i++) {
+        var t = tokens[i]
+        if (colorMap.hasOwnProperty(t)) result = colorMap[t]
+        else if (/^#[0-9a-f]{6}$/.test(t)) result = t
+    }
+    return result
 }
 
 function mailFontSize(mail, base) {
-    if (!mail) return base
-    var m = mail.toLowerCase()
-    if (m.indexOf("big")   >= 0) return base * 1.5
-    if (m.indexOf("small") >= 0) return base * 0.8
-    return base
+    var tokens = _mailTokens(mail)
+    var result = base
+    for (var i = 0; i < tokens.length; i++) {
+        if (tokens[i] === "big") result = base * 1.5
+        else if (tokens[i] === "small") result = base * 0.8
+        else if (tokens[i] === "medium") result = base
+    }
+    return result
 }
 
 function mailPosition(mail) {
-    if (!mail) return "naka"
-    var m = mail.toLowerCase()
-    if (m.indexOf("ue")    >= 0) return "ue"
-    if (m.indexOf("shita") >= 0) return "shita"
-    return "naka"
+    var tokens = _mailTokens(mail)
+    var result = "naka"
+    for (var i = 0; i < tokens.length; i++) {
+        if (tokens[i] === "ue" || tokens[i] === "shita" || tokens[i] === "naka")
+            result = tokens[i]
+    }
+    return result
 }

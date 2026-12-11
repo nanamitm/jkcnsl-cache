@@ -1,6 +1,8 @@
 #pragma once
 #include <QObject>
 #include <QNetworkAccessManager>
+#include <QPointer>
+#include <QNetworkReply>
 #include <QVariantMap>
 
 class ScheduleService : public QObject {
@@ -28,6 +30,8 @@ private:
     void parseResponse(const QByteArray &data);
 
     QNetworkAccessManager m_nam;
+    QPointer<QNetworkReply> m_activeReply;
+    quint64 m_requestSeq = 0;
     bool        m_loading = false;
     QVariantMap m_data;
     QString     m_error;
