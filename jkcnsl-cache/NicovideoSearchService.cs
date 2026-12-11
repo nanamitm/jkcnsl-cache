@@ -8,7 +8,7 @@ namespace jkcnsl_cache;
 // ScheduledStartUtc が null = onair（即接続可）、non-null = 配信予定の開始時刻(UTC)
 public record NicovideoSearchResult(string LvId, DateTime? ScheduledStartUtc, bool IsReserved = false);
 
-public class NicovideoSearchService
+public class NicovideoSearchService : IDisposable
 {
     private readonly ILogger<NicovideoSearchService> _logger;
     private readonly TimeSpan _interval;
@@ -48,7 +48,7 @@ public class NicovideoSearchService
         var tzId = config.GetValue<string>("CacheServer:BroadcastTimeZone");
         _broadcastTz = string.IsNullOrEmpty(tzId)
             ? TimeZoneInfo.Local
-            : TimeZoneInfo.FindSystemTimeZoneById(tzId);
+            : ResolveTimeZone(tzId);
         _logger.LogInformation("[SearchService] 配信時刻のタイムゾーン: {Tz}", _broadcastTz.DisplayName);
 
         _http = new HttpClient(new SocketsHttpHandler
@@ -341,8 +341,10 @@ public class NicovideoSearchService
         }
     }
 
+    // DI のシングルトンとして作られるので、コンテナの破棄時に HttpClient も片付ける
     public void Dispose() => _http.Dispose();
 
+    // 設定のタイムゾーン ID が見つからない環境（Windows と Linux で ID が違うなど）でも起動を止めず、JST に寄せる
     private static TimeZoneInfo ResolveTimeZone(string tzId)
     {
         try { return TimeZoneInfo.FindSystemTimeZoneById(tzId); }

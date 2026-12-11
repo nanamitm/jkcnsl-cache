@@ -61,7 +61,7 @@ public sealed class CommentStorageService : BackgroundService
                     Directory.CreateDirectory(dir);
                 conn = OpenConnection();
                 InitSchema(conn);
-        _schemaReady = true;
+                _schemaReady = true;
             }
             catch (Exception ex)
             {
