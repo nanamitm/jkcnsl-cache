@@ -16,25 +16,67 @@ type ActiveComment = {
   slot?: number
 }
 
-class TrackManager {
-  private tracks: number[]
+// 流れるコメントは x = cw - progress * (cw + width + SCROLL_TAIL_PX) で動く（commentX と同じ式）
+const SCROLL_TAIL_PX = 20
+// 同じ段で前のコメントとの間に空ける最小の間隔
+const TRACK_GAP_PX = 8
+
+type TrackEntry = { start: number; duration: number; width: number }
+
+export class TrackManager {
+  private tracks: (TrackEntry | null)[]
   private trackH: number
 
   constructor(count: number, trackH: number) {
-    this.tracks = new Array(count).fill(0)
+    this.tracks = new Array(count).fill(null)
     this.trackH = trackH
   }
 
+  // 上の段から順に、前のコメントと重ならない段を選ぶ。どの段も空かないときは、
+  // 前のコメントが最も早く画面から抜ける段に重ねる
   allocate(tw: number, cw: number, now: number, durationMs: number): number {
-    const idx = this.tracks.reduce((best, t, i) => t < this.tracks[best] ? i : best, 0)
-    const clearMs = durationMs * ((tw + 20) / Math.max(1, cw + tw + 20))
-    this.tracks[idx] = now + clearMs
+    const next: TrackEntry = { start: now, duration: durationMs, width: tw }
+    let idx = -1
+    let fallback = 0
+    let fallbackEnd = Infinity
+    for (let i = 0; i < this.tracks.length; i++) {
+      const prev = this.tracks[i]
+      if (!prev || TrackManager.canFollow(prev, next, cw)) { idx = i; break }
+      const end = TrackManager.tailExitAt(prev, cw)
+      if (end < fallbackEnd) { fallbackEnd = end; fallback = i }
+    }
+    if (idx < 0) idx = fallback
+    this.tracks[idx] = next
     return idx * this.trackH
+  }
+
+  private static speed(e: TrackEntry, cw: number) {
+    return (cw + e.width + SCROLL_TAIL_PX) / Math.max(1, e.duration)
+  }
+
+  // 前のコメントの末尾が画面左端に達する時刻
+  private static tailExitAt(e: TrackEntry, cw: number) {
+    return e.start + (cw + e.width) / TrackManager.speed(e, cw)
+  }
+
+  // 後から出す next が、前の prev に重ならずに続けられるか。
+  // 2つの間隔は時間に対して一次なので、next の出現時と prev の末尾が抜ける時の両端だけ確かめればよい
+  static canFollow(prev: TrackEntry, next: TrackEntry, cw: number): boolean {
+    const exitAt = TrackManager.tailExitAt(prev, cw)
+    if (exitAt <= next.start) return true
+    const vp = TrackManager.speed(prev, cw)
+    const vn = TrackManager.speed(next, cw)
+    // next の出現時: prev の末尾が右端から間隔ぶん以上入り込んでいる
+    const prevTailAtStart = cw - vp * (next.start - prev.start) + prev.width
+    if (prevTailAtStart + TRACK_GAP_PX > cw) return false
+    // prev の末尾が左端に達する時: next の先頭がまだ間隔ぶん以上後ろにいる
+    const nextHeadAtExit = cw - vn * (exitAt - next.start)
+    return nextHeadAtExit >= TRACK_GAP_PX
   }
 
   resize(count: number, h: number) {
     this.trackH = h
-    this.tracks = new Array(count).fill(0)
+    this.tracks = new Array(count).fill(null)
   }
 }
 
@@ -115,7 +157,7 @@ export class CommentOverlay {
 
     const scrollDuration = Math.max(
       this.scrollDuration,
-      ((cw + width + 20) / MAX_SCROLL_SPEED_PX_PER_SEC) * 1000)
+      ((cw + width + SCROLL_TAIL_PX) / MAX_SCROLL_SPEED_PX_PER_SEC) * 1000)
 
     const item: ActiveComment = {
       content: chat.content,
@@ -220,7 +262,7 @@ export class CommentOverlay {
     if (item.style.position !== 'naka')
       return Math.round((cw - item.width) / 2)
     const progress = elapsed / item.duration
-    return cw - progress * (cw + item.width + 20)
+    return cw - progress * (cw + item.width + SCROLL_TAIL_PX)
   }
 
   private drawText(item: ActiveComment, x: number, y: number) {
