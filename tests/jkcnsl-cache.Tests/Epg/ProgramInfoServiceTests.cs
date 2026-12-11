@@ -224,7 +224,7 @@ public sealed class ProgramInfoServiceTests : IDisposable
             ["CacheServer:EpgUpdateAvoidWindow:Start"] = "00:00",
             ["CacheServer:EpgUpdateAvoidWindow:End"] = "23:59:59",
         });
-        var now = DateTimeOffset.UtcNow;
+        var now = new DateTimeOffset(2026, 11, 15, 12, 0, 0, TimeSpan.FromHours(9));
         var today = CurrentBroadcastDate();
         Assert.True(service.IsInEpgUpdateAvoidWindow(now));
 
