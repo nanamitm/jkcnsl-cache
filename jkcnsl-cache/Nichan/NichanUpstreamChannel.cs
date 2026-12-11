@@ -179,7 +179,7 @@ public sealed class NichanUpstreamChannel : UpstreamChannelBase
                     nextSelect = DateTimeOffset.MinValue;
                     lastSelectAt = null;
                     Interlocked.Exchange(ref _forceReadyAtTicks, long.MaxValue);
-                    lock (_lock) _threads.Clear();
+                    lock (_lock) { _threads.Clear(); _threadsMessage = null; }
                 }
             }
             else if (now - lastClientSeen > IdleAfter)
