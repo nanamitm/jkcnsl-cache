@@ -8,7 +8,7 @@ namespace jkcnsl_cache;
 // ScheduledStartUtc が null = onair（即接続可）、non-null = 配信予定の開始時刻(UTC)
 public record NicovideoSearchResult(string LvId, DateTime? ScheduledStartUtc, bool IsReserved = false);
 
-public class NicovideoSearchService
+public class NicovideoSearchService : IDisposable
 {
     private readonly ILogger<NicovideoSearchService> _logger;
     private readonly TimeSpan _interval;
@@ -48,7 +48,7 @@ public class NicovideoSearchService
         var tzId = config.GetValue<string>("CacheServer:BroadcastTimeZone");
         _broadcastTz = string.IsNullOrEmpty(tzId)
             ? TimeZoneInfo.Local
-            : TimeZoneInfo.FindSystemTimeZoneById(tzId);
+            : ResolveTimeZone(tzId);
         _logger.LogInformation("[SearchService] 配信時刻のタイムゾーン: {Tz}", _broadcastTz.DisplayName);
 
         _http = new HttpClient(new SocketsHttpHandler
@@ -211,7 +211,7 @@ public class NicovideoSearchService
                     var dm = Regex.Match(title, @"(\d{4})年(\d{1,2})月(\d{1,2})日");
                     if (dm.Success && DateTime.TryParseExact(
                             $"{dm.Groups[1].Value}/{dm.Groups[2].Value}/{dm.Groups[3].Value}",
-                            "yyyy/M/d", null,
+                            "yyyy/M/d", System.Globalization.CultureInfo.InvariantCulture,
                             System.Globalization.DateTimeStyles.None, out var jst))
                         startTime = TimeZoneInfo.ConvertTimeToUtc(jst, _broadcastTz);
                 }
@@ -241,7 +241,7 @@ public class NicovideoSearchService
             var matches = Regex.Matches(html,
                 @"href=""(?:https://live\.nicovideo\.jp)?/watch/(lv\d{8,})[^""]*""[^>]*>\s*([^<\r\n]{3,80})");
             return matches
-                .Select(m => (m.Groups[1].Value, m.Groups[2].Value.Trim()))
+                .Select(m => (m.Groups[1].Value, WebUtility.HtmlDecode(m.Groups[2].Value).Trim()))
                 .Where(p => !string.IsNullOrEmpty(p.Item2))
                 .DistinctBy(p => p.Item1)
                 .ToList();
@@ -281,7 +281,7 @@ public class NicovideoSearchService
         {
             _logger.LogInformation("[SearchService] [{Channel}] 配信予定: {LvId} → {Time} JST",
                 channel, result.LvId,
-                result.ScheduledStartUtc.HasValue ? result.ScheduledStartUtc.Value.AddHours(9).ToString("MM/dd HH:mm") : "時刻不明");
+                result.ScheduledStartUtc.HasValue ? TimeZoneInfo.ConvertTimeFromUtc(result.ScheduledStartUtc.Value, _broadcastTz).ToString("MM/dd HH:mm") : "時刻不明");
             return;
         }
 
@@ -321,14 +321,14 @@ public class NicovideoSearchService
             // 形式1: "2026/4/27(土) 21:00開始"
             var m = Regex.Match(html, @"(\d{4}/\d{1,2}/\d{1,2})\([^)]+\)\s+(\d{2}:\d{2})開始");
             if (m.Success && DateTime.TryParseExact($"{m.Groups[1].Value} {m.Groups[2].Value}",
-                    "yyyy/M/d HH:mm", null,
+                    "yyyy/M/d HH:mm", System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.None, out var jst1))
                 return TimeZoneInfo.ConvertTimeToUtc(jst1, _broadcastTz);
             // 形式2: "2026年4月27日(土) 21:00開始"
             var m2 = Regex.Match(html, @"(\d{4})年(\d{1,2})月(\d{1,2})日[^<]{0,20}(\d{2}:\d{2})開始");
             if (m2.Success && DateTime.TryParseExact(
                     $"{m2.Groups[1].Value}/{m2.Groups[2].Value}/{m2.Groups[3].Value} {m2.Groups[4].Value}",
-                    "yyyy/M/d HH:mm", null,
+                    "yyyy/M/d HH:mm", System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.None, out var jst2))
                 return TimeZoneInfo.ConvertTimeToUtc(jst2, _broadcastTz);
             return null;
@@ -338,6 +338,20 @@ public class NicovideoSearchService
             ct.ThrowIfCancellationRequested();
             _logger.LogWarning(ex, "[SearchService] 配信予定時刻取得失敗: {LvId}", lvId);
             return null;
+        }
+    }
+
+    // DI のシングルトンとして作られるので、コンテナの破棄時に HttpClient も片付ける
+    public void Dispose() => _http.Dispose();
+
+    // 設定のタイムゾーン ID が見つからない環境（Windows と Linux で ID が違うなど）でも起動を止めず、JST に寄せる
+    private static TimeZoneInfo ResolveTimeZone(string tzId)
+    {
+        try { return TimeZoneInfo.FindSystemTimeZoneById(tzId); }
+        catch
+        {
+            try { return TimeZoneInfo.FindSystemTimeZoneById("Tokyo Standard Time"); }
+            catch { return TimeZoneInfo.CreateCustomTimeZone("JST", TimeSpan.FromHours(9), "JST", "JST"); }
         }
     }
 }
