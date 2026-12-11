@@ -100,11 +100,15 @@ if [[ ! "$EMAIL" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]]; then
     exit 1
 fi
 for p in "$PORT" "$STATUS_PORT"; do
-    if [[ ! "$p" =~ ^[0-9]+$ ]] || (( p < 1 || p > 65535 )); then
+    if [[ ! "$p" =~ ^[1-9][0-9]*$ ]] || (( 10#$p < 1 || 10#$p > 65535 )); then
         echo "エラー: ポート番号が正しくありません: $p" >&2
         exit 1
     fi
 done
+if [[ "$PORT" == "$STATUS_PORT" ]]; then
+    echo "エラー: --port と --status-port に同じポートは指定できません: $PORT" >&2
+    exit 1
+fi
 if [[ "$MODE" == "wss" && ! -f "$DEPLOY_DIR/nginx.conf" ]]; then
     echo "エラー: nginx.conf が見つかりません ($DEPLOY_DIR)" >&2
     exit 1
@@ -213,20 +217,32 @@ if [[ "$MODE" == "wss" ]]; then
     PUBLIC_URL="wss://$DOMAIN"
 else
     BIND_ADDR="0.0.0.0"
-    LAN_IP="$(hostname -I | awk '{print $1}')"
+    LAN_IP="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+    if [[ -z "$LAN_IP" ]]; then
+        LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    fi
     LAN_IP="${LAN_IP:-127.0.0.1}"
-    PUBLIC_URL="ws://$LAN_IP:$PORT"
+    if [[ "$LAN_IP" == *:* ]]; then
+        PUBLIC_URL="ws://[$LAN_IP]:$PORT"
+    else
+        PUBLIC_URL="ws://$LAN_IP:$PORT"
+    fi
 fi
 
-sed -i \
-    -e "s|\"BindAddress\": \"[^\"]*\"|\"BindAddress\": \"$BIND_ADDR\"|" \
-    -e "s|\"MainPort\": [0-9]*|\"MainPort\": $PORT|" \
-    -e "s|\"StatusPort\": [0-9]*|\"StatusPort\": $STATUS_PORT|" \
-    -e "s|\"PublicBaseUrl\": \"[^\"]*\"|\"PublicBaseUrl\": \"$PUBLIC_URL\"|" \
-    "$APP_DIR/appsettings.json"
-# API キーなどを含むので、root と jkcnsl だけが読めるようにする
-chown root:"$SERVICE_USER" "$APP_DIR/appsettings.json"
-chmod 640 "$APP_DIR/appsettings.json"
+# API キーなどを含むので、一時的に world-readable にならないよう umask 027 で一時ファイル経由置換する
+(
+    umask 027
+    tmp_cfg="$(mktemp "$APP_DIR/appsettings.json.XXXXXX")"
+    sed \
+        -e "s|\"BindAddress\": \"[^\"]*\"|\"BindAddress\": \"$BIND_ADDR\"|" \
+        -e "s|\"MainPort\": [0-9]*|\"MainPort\": $PORT|" \
+        -e "s|\"StatusPort\": [0-9]*|\"StatusPort\": $STATUS_PORT|" \
+        -e "s|\"PublicBaseUrl\": \"[^\"]*\"|\"PublicBaseUrl\": \"$PUBLIC_URL\"|" \
+        "$APP_DIR/appsettings.json" > "$tmp_cfg"
+    chown root:"$SERVICE_USER" "$tmp_cfg"
+    chmod 640 "$tmp_cfg"
+    mv "$tmp_cfg" "$APP_DIR/appsettings.json"
+)
 
 # --- 6. systemd サービス登録 ---
 install -o root -g root -m 644 "$DEPLOY_DIR/jkcnsl-cache.service" /etc/systemd/system/jkcnsl-cache.service
@@ -241,6 +257,22 @@ if [[ "$MODE" == "wss" ]]; then
     CERT_FILE="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
     install -d -m 755 "$ACME_ROOT"
 
+    # WebSocket 用 map は単一ファイルとして conf.d に配置し、複数サイト/ドメイン変更時の重複定義を防ぐ
+    cat > /etc/nginx/conf.d/jkcnsl-upgrade.conf <<'EOF'
+# managed-by: jkcnsl-cache
+map $http_upgrade $jkcnsl_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+EOF
+    systemctl enable nginx
+    IPV6_LISTEN_80=""
+    IPV6_LISTEN_443=""
+    if [ -f /proc/net/if_inet6 ]; then
+        IPV6_LISTEN_80="    listen [::]:80;"
+        IPV6_LISTEN_443="    listen [::]:443 ssl;"
+    fi
+
     if [ ! -f "$CERT_FILE" ]; then
         # 本設定は証明書ファイルを参照するため、証明書がないと nginx -t が通らない。
         # 先に HTTP だけの仮設定で Let's Encrypt の確認用パスを公開して証明書を取る
@@ -248,6 +280,7 @@ if [[ "$MODE" == "wss" ]]; then
 # managed-by: jkcnsl-cache（証明書取得用の仮設定。setup.sh が本設定で置き換えます）
 server {
     listen 80;
+${IPV6_LISTEN_80}
     server_name $DOMAIN;
 
     location /.well-known/acme-challenge/ {
@@ -261,21 +294,27 @@ server {
 EOF
         ln -sf "$SITE_FILE" "/etc/nginx/sites-enabled/$DOMAIN"
         nginx -t
-        systemctl reload nginx
+        systemctl reload-or-restart nginx
 
-        certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" \
+        if ! certbot certonly --webroot -w "$ACME_ROOT" -d "$DOMAIN" \
             --non-interactive --agree-tos -m "$EMAIL" \
-            --deploy-hook "systemctl reload nginx"
+            --deploy-hook "systemctl reload nginx"; then
+            rm -f "/etc/nginx/sites-enabled/$DOMAIN" "$SITE_FILE"
+            nginx -t && systemctl reload-or-restart nginx || true
+            exit 1
+        fi
     else
         echo "証明書は取得済みです: $CERT_FILE"
     fi
 
     sed -e "s/your-vps\.example\.com/$DOMAIN/g" \
         -e "s|127\.0\.0\.1:5000|127.0.0.1:$PORT|g" \
+        -e "s|# __IPV6_LISTEN_80__|$IPV6_LISTEN_80|" \
+        -e "s|# __IPV6_LISTEN_443__|$IPV6_LISTEN_443|" \
         "$DEPLOY_DIR/nginx.conf" > "$SITE_FILE"
     ln -sf "$SITE_FILE" "/etc/nginx/sites-enabled/$DOMAIN"
     nginx -t
-    systemctl reload nginx
+    systemctl reload-or-restart nginx
 fi
 
 echo ""

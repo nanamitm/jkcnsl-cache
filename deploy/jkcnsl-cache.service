@@ -8,9 +8,7 @@ Type=simple
 User=jkcnsl
 Group=jkcnsl
 WorkingDirectory=/opt/jkcnsl-cache
-# 書き込む場所（DB・ローカル設定の local/ と単一ファイル展開先の .extract/）を用意する。
-# 先頭の + で root として実行する（/opt/jkcnsl-cache 自体は root 所有で、サービスからは書けない）
-ExecStartPre=+/usr/bin/install -d -o jkcnsl -g jkcnsl -m 750 /opt/jkcnsl-cache/local /opt/jkcnsl-cache/.extract
+# local/ と .extract/ は setup.sh / update.sh で事前作成する（ProtectSystem=strict 下では ExecStartPre で作成不可）
 ExecStart=/opt/jkcnsl-cache/jkcnsl-cache
 Restart=always
 RestartSec=5

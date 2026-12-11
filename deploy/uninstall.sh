@@ -64,8 +64,15 @@ if [ -d /etc/nginx/sites-available ]; then
         fi
     done
 fi
-if [ "$NGINX_REMOVED" -eq 1 ] && command -v nginx &>/dev/null; then
-    nginx -t && systemctl reload nginx
+if [ "$NGINX_REMOVED" -eq 1 ]; then
+    rm -f /etc/nginx/conf.d/jkcnsl-upgrade.conf
+    if command -v nginx &>/dev/null && systemctl is-active --quiet nginx 2>/dev/null; then
+        if nginx -t; then
+            systemctl reload nginx || echo "警告: nginx のリロードに失敗しました" >&2
+        else
+            echo "警告: nginx -t が失敗したためリロードをスキップしました" >&2
+        fi
+    fi
 fi
 rm -rf "$ACME_ROOT"
 
