@@ -27,7 +27,7 @@ class TrackManager {
 
   allocate(tw: number, cw: number, now: number, durationMs: number): number {
     const idx = this.tracks.reduce((best, t, i) => t < this.tracks[best] ? i : best, 0)
-    const clearMs = durationMs * ((cw + tw) / (cw + 0.01))
+    const clearMs = durationMs * ((tw + 20) / Math.max(1, cw + tw + 20))
     this.tracks[idx] = now + clearMs
     return idx * this.trackH
   }
@@ -140,10 +140,39 @@ export class CommentOverlay {
       item.y = Math.max(0, ch - ((slot + 1) * lineH))
     }
 
+    this.pruneExpired(now)
     this.active.push(item)
     if (style.position === 'naka')
       this.trimScrollComments()
+    else
+      this.trimFixedComments()
     this.ensureLoop()
+  }
+
+  private pruneExpired(now: number) {
+    if (this.active.length === 0) return
+    this.active = this.active.filter(item => {
+      if (now - item.start < item.duration) return true
+      if (item.slot !== undefined) {
+        if (item.style.position === 'ue') this.ueSlots.free(item.slot)
+        else if (item.style.position === 'shita') this.shitaSlots.free(item.slot)
+      }
+      return false
+    })
+  }
+
+  private trimFixedComments(maxFixed = 64) {
+    let overflow = this.active.filter(item => item.style.position !== 'naka').length - maxFixed
+    if (overflow <= 0) return
+    this.active = this.active.filter(item => {
+      if (overflow <= 0 || item.style.position === 'naka') return true
+      if (item.slot !== undefined) {
+        if (item.style.position === 'ue') this.ueSlots.free(item.slot)
+        else if (item.style.position === 'shita') this.shitaSlots.free(item.slot)
+      }
+      overflow--
+      return false
+    })
   }
 
   private trimScrollComments() {
