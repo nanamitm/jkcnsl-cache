@@ -17,6 +17,7 @@ public sealed class CommentStorageService : BackgroundService
     private record struct CommentEntry(string Channel, byte[] Data, long ReceivedAt);
 
     private long _sessionInserted;
+    private volatile bool _schemaReady;
     private long _lastInsertAtTicks;
 
     public CommentStorageService(IConfiguration config, ILogger<CommentStorageService> logger)
@@ -60,6 +61,7 @@ public sealed class CommentStorageService : BackgroundService
                     Directory.CreateDirectory(dir);
                 conn = OpenConnection();
                 InitSchema(conn);
+        _schemaReady = true;
             }
             catch (Exception ex)
             {
@@ -119,7 +121,7 @@ public sealed class CommentStorageService : BackgroundService
         DateTimeOffset from, DateTimeOffset to, string? channel,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        if (!File.Exists(_dbPath)) yield break;
+        if (!_schemaReady || !File.Exists(_dbPath)) yield break;
 
         await using var conn = OpenConnection(readOnly: true);
         using var cmd = conn.CreateCommand();
@@ -170,26 +172,34 @@ public sealed class CommentStorageService : BackgroundService
 
         foreach (var entry in batch)
         {
+            string? content;
+            object noVal, dtVal, uidVal, anonVal, mailVal;
             try
             {
                 using var doc = JsonDocument.Parse(entry.Data);
-                if (!doc.RootElement.TryGetProperty("chat", out var chat)) continue;
+                if (!doc.RootElement.TryGetProperty("chat", out var chat) || chat.ValueKind != JsonValueKind.Object) continue;
 
-                var content = chat.TryGetProperty("content", out var c) ? c.GetString() : null;
+                content = chat.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
                 if (string.IsNullOrEmpty(content)) continue;
 
-                pRecv.Value = entry.ReceivedAt;
-                pCh.Value   = entry.Channel;
-                pNo.Value   = chat.TryGetProperty("no",        out var no)  ? (object)no.GetInt64()  : DBNull.Value;
-                pDt.Value   = chat.TryGetProperty("date",      out var dt)  ? (object)dt.GetInt64()  : DBNull.Value;
-                pUid.Value  = chat.TryGetProperty("user_id",   out var uid) ? uid.GetString() ?? (object)DBNull.Value : DBNull.Value;
-                pAnon.Value = chat.TryGetProperty("anonymity", out var anon) ? anon.GetInt32() : 0;
-                pMail.Value = chat.TryGetProperty("mail",      out var mail) ? mail.GetString() ?? (object)DBNull.Value : DBNull.Value;
-                pCnt.Value  = content;
-                cmd.ExecuteNonQuery();
-                inserted++;
+                noVal   = chat.TryGetProperty("no",        out var no)   && no.ValueKind == JsonValueKind.Number && no.TryGetInt64(out var noInt) ? noInt : DBNull.Value;
+                dtVal   = chat.TryGetProperty("date",      out var dt)   && dt.ValueKind == JsonValueKind.Number && dt.TryGetInt64(out var dtInt) ? dtInt : DBNull.Value;
+                uidVal  = chat.TryGetProperty("user_id",   out var uid)  && uid.ValueKind == JsonValueKind.String ? (object?)uid.GetString() ?? DBNull.Value : DBNull.Value;
+                anonVal = chat.TryGetProperty("anonymity", out var anon) && anon.ValueKind == JsonValueKind.Number && anon.TryGetInt32(out var anonInt) ? anonInt : 0;
+                mailVal = chat.TryGetProperty("mail",      out var mail) && mail.ValueKind == JsonValueKind.String ? (object?)mail.GetString() ?? DBNull.Value : DBNull.Value;
             }
-            catch { /* malformed JSON は無視 */ }
+            catch (JsonException) { continue; /* malformed JSON は無視 */ }
+
+            pRecv.Value = entry.ReceivedAt;
+            pCh.Value   = entry.Channel;
+            pNo.Value   = noVal;
+            pDt.Value   = dtVal;
+            pUid.Value  = uidVal;
+            pAnon.Value = anonVal;
+            pMail.Value = mailVal;
+            pCnt.Value  = content;
+            cmd.ExecuteNonQuery();
+            inserted++;
         }
         tx.Commit();
         if (inserted > 0)
@@ -218,21 +228,29 @@ public sealed class CommentStorageService : BackgroundService
             Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
         }.ToString();
         var conn = new SqliteConnection(cs);
-        conn.Open();
-        using (var busyCmd = conn.CreateCommand())
+        try
         {
-            busyCmd.CommandText = "PRAGMA busy_timeout=5000";
-            busyCmd.ExecuteNonQuery();
+            conn.Open();
+            using (var busyCmd = conn.CreateCommand())
+            {
+                busyCmd.CommandText = "PRAGMA busy_timeout=5000";
+                busyCmd.ExecuteNonQuery();
+            }
+            if (!readOnly)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "PRAGMA journal_mode=WAL";
+                cmd.ExecuteNonQuery();
+                cmd.CommandText = "PRAGMA synchronous=NORMAL";
+                cmd.ExecuteNonQuery();
+            }
+            return conn;
         }
-        if (!readOnly)
+        catch
         {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "PRAGMA journal_mode=WAL";
-            cmd.ExecuteNonQuery();
-            cmd.CommandText = "PRAGMA synchronous=NORMAL";
-            cmd.ExecuteNonQuery();
+            conn.Dispose();
+            throw;
         }
-        return conn;
     }
 
     private static void InitSchema(SqliteConnection conn)
