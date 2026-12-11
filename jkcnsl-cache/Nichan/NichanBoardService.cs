@@ -72,6 +72,8 @@ public sealed partial class NichanBoardService
                     {
                         _logger.LogInformation("5ch 板の移転を検出しました: {From} → {To}", actual, resolved);
                         _moved[board.AbsoluteUri] = resolved;
+                        cache.LastModified = null;
+                        cache.Threads = null;
                         actual = resolved;
                         continue;
                     }

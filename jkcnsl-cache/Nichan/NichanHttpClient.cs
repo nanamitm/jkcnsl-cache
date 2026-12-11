@@ -180,7 +180,7 @@ public sealed class NichanHttpClient : IDisposable
             if (code is 401 or 403)
             {
                 var until = DateTimeOffset.UtcNow + _options.BlockedWait;
-                state.BlockedUntil = until;
+                state.ExtendBlockedUntil(until);
                 _logger.LogWarning("5ch {Host} から {Code} が返りました。{Until} までこのホストへのアクセスを停止します: {Uri}",
                     host, code, until.ToLocalTime().ToString("HH:mm:ss"), request.RequestUri);
                 response.Dispose();
@@ -193,7 +193,7 @@ public sealed class NichanHttpClient : IDisposable
                 if (delay < TimeSpan.FromSeconds(10)) delay = TimeSpan.FromSeconds(10);
                 if (delay > TimeSpan.FromHours(1)) delay = TimeSpan.FromHours(1);
                 var until = DateTimeOffset.UtcNow + delay;
-                state.BlockedUntil = until;
+                state.ExtendBlockedUntil(until);
                 _logger.LogWarning("5ch {Host} から {Code} が返りました。{Seconds} 秒間このホストへのアクセスを停止します",
                     host, code, (int)delay.TotalSeconds);
                 response.Dispose();
@@ -211,6 +211,8 @@ public sealed class NichanHttpClient : IDisposable
     {
         _client.Dispose();
         _concurrency.Dispose();
+        foreach (var state in _hosts.Values)
+            state.Gate.Dispose();
     }
 
     private sealed class HostState
@@ -227,6 +229,17 @@ public sealed class NichanHttpClient : IDisposable
                 return ticks == 0 ? DateTimeOffset.MinValue : new DateTimeOffset(ticks, TimeSpan.Zero);
             }
             set => Interlocked.Exchange(ref _blockedUntilTicks, value.UtcTicks);
+        }
+
+        public void ExtendBlockedUntil(DateTimeOffset until)
+        {
+            var target = until.UtcTicks;
+            while (true)
+            {
+                var current = Interlocked.Read(ref _blockedUntilTicks);
+                if (target <= current) return;
+                if (Interlocked.CompareExchange(ref _blockedUntilTicks, target, current) == current) return;
+            }
         }
     }
 }

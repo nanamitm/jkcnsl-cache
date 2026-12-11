@@ -79,14 +79,15 @@ public sealed class NichanDatLoader
                 Buffer.BlockCopy(body, 1, candidate, _data.Length, body.Length - 1);
             }
 
-            // 末尾が行の途中なら、そこは次回取り直す
+            // 末尾が行の途中なら、そこは次回取り直す（途中切れの場合は Last-Modified を進めない）
             var end = Array.LastIndexOf(candidate, (byte)'\n');
             if (end < 0)
                 return [];
-            if (end + 1 < candidate.Length)
+            var truncated = end + 1 < candidate.Length;
+            if (truncated)
                 candidate = candidate[..(end + 1)];
 
-            _lastModified = response.Content.Headers.LastModified?.ToString("r");
+            _lastModified = truncated ? null : response.Content.Headers.LastModified?.ToString("r");
             var previousLines = code == HttpStatusCode.OK ? 0 : _lineCount;
             var knownLines = _lineCount;
             var newBytes = code == HttpStatusCode.OK
@@ -104,11 +105,14 @@ public sealed class NichanDatLoader
         var text = NichanDatParser.ShiftJis.GetString(newBytes);
         var result = new List<NichanRes>();
         var number = startLine;
-        foreach (var line in text.Split('\n'))
+        var lines = text.Split('\n');
+        var lineCount = lines.Length > 0 && lines[^1].Length == 0 ? lines.Length - 1 : lines.Length;
+        for (var i = 0; i < lineCount; i++)
         {
+            number++;
+            var line = lines[i].TrimEnd('\r');
             if (line.Length == 0)
                 continue;
-            number++;
             var res = NichanDatParser.ParseLine(number, line, out var title);
             if (number == 1 && title != null)
                 Title = title;
