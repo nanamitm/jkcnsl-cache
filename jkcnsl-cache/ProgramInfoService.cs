@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Net;
@@ -455,6 +456,10 @@ public sealed class ProgramInfoService : BackgroundService
             CopyExistingBsFujiSubChannelPrograms(broadcastDate, newEpgPrograms);
         }
 
+        // ベース EPG のみを epg_programs へ保存（外部インポートを上書き合成する前に保存して汚染を防ぐ）
+        foreach (var (jkId, programs) in newEpgPrograms)
+            _epgStorage.SavePrograms(jkId, programs);
+
         lock (_lock)
         {
             // 外部インポートの反映は、差し替えと同じロックの中で DB から読む。
@@ -471,9 +476,6 @@ public sealed class ProgramInfoService : BackgroundService
             _loadedBroadcastDates.Add(broadcastDate.AddDays(1));
             _lastFetchUtc = DateTimeOffset.UtcNow;
         }
-
-        foreach (var (jkId, programs) in newEpgPrograms)
-            _epgStorage.SavePrograms(jkId, programs);
 
         _logger.LogDebug("[ProgramInfo] EPG を更新しました: {Date}-{NextDate} ({Count} channels)",
             broadcastDate, broadcastDate.AddDays(1), newEpgPrograms.Count);
@@ -645,6 +647,12 @@ public sealed class ProgramInfoService : BackgroundService
         DateTimeOffset from, DateTimeOffset to)
     {
         var importedPrograms = _epgStorage.QueryImportedPrograms(from, to);
+        return ApplyImportedProgramsMap(epgPrograms, importedPrograms);
+    }
+
+    private static bool ApplyImportedProgramsMap(Dictionary<string, List<EpgProgram>> epgPrograms,
+        Dictionary<string, List<EpgProgram>> importedPrograms)
+    {
         if (importedPrograms.Count == 0)
             return false;
 
@@ -698,68 +706,34 @@ public sealed class ProgramInfoService : BackgroundService
         return map;
     }
 
-    private void CopyExistingAtxPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms)
+    private void CopyExistingProgramsFromBoundary(string channelVideo, DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms)
     {
-        if (_loadedAtxBroadcastDate != broadcastDate)
-            return;
-
-        lock (_lock)
-        {
-            if (_epgPrograms.TryGetValue("jk333", out var programs))
-                epgPrograms["jk333"] = programs.ToList();
-        }
-    }
-
-    private void CopyExistingOujPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms)
-    {
-        if (_loadedOujBroadcastDate != broadcastDate)
-            return;
-
-        lock (_lock)
-        {
-            if (_epgPrograms.TryGetValue("jk531", out var programs))
-                epgPrograms["jk531"] = programs.ToList();
-        }
-    }
-
-    private void CopyExistingBs4SubChannelPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms)
-    {
-        if (_loadedBs4SubChannelBroadcastDate != broadcastDate)
-            return;
-
-        var channelVideo = _config["CacheServer:Bs4SubChannelProgram:ChannelVideo"] ?? "jk142";
+        var boundary = CreateBroadcastBoundary(broadcastDate);
         lock (_lock)
         {
             if (_epgPrograms.TryGetValue(channelVideo, out var programs))
-                epgPrograms[channelVideo] = programs.ToList();
+            {
+                var remaining = programs.Where(p => p.EndAt > boundary).ToList();
+                if (remaining.Count > 0)
+                    epgPrograms[channelVideo] = remaining;
+            }
         }
     }
 
-    private void CopyExistingBsTbsSubChannelPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms)
-    {
-        if (_loadedBsTbsSubChannelBroadcastDate != broadcastDate)
-            return;
+    private void CopyExistingAtxPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms) =>
+        CopyExistingProgramsFromBoundary("jk333", broadcastDate, epgPrograms);
 
-        var channelVideo = _config["CacheServer:BsTbsSubChannelProgram:ChannelVideo"] ?? "jk162";
-        lock (_lock)
-        {
-            if (_epgPrograms.TryGetValue(channelVideo, out var programs))
-                epgPrograms[channelVideo] = programs.ToList();
-        }
-    }
+    private void CopyExistingOujPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms) =>
+        CopyExistingProgramsFromBoundary("jk531", broadcastDate, epgPrograms);
 
-    private void CopyExistingBsFujiSubChannelPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms)
-    {
-        if (_loadedBsFujiSubChannelBroadcastDate != broadcastDate)
-            return;
+    private void CopyExistingBs4SubChannelPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms) =>
+        CopyExistingProgramsFromBoundary(_config["CacheServer:Bs4SubChannelProgram:ChannelVideo"] ?? "jk142", broadcastDate, epgPrograms);
 
-        var channelVideo = _config["CacheServer:BsFujiSubChannelProgram:ChannelVideo"] ?? "jk182";
-        lock (_lock)
-        {
-            if (_epgPrograms.TryGetValue(channelVideo, out var programs))
-                epgPrograms[channelVideo] = programs.ToList();
-        }
-    }
+    private void CopyExistingBsTbsSubChannelPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms) =>
+        CopyExistingProgramsFromBoundary(_config["CacheServer:BsTbsSubChannelProgram:ChannelVideo"] ?? "jk162", broadcastDate, epgPrograms);
+
+    private void CopyExistingBsFujiSubChannelPrograms(DateOnly broadcastDate, Dictionary<string, List<EpgProgram>> epgPrograms) =>
+        CopyExistingProgramsFromBoundary(_config["CacheServer:BsFujiSubChannelProgram:ChannelVideo"] ?? "jk182", broadcastDate, epgPrograms);
 
     private async Task<bool> FetchAtxProgramsAsync(DateOnly broadcastDate,
         Dictionary<string, List<EpgProgram>> epgPrograms, CancellationToken ct)
@@ -1290,7 +1264,7 @@ public sealed class ProgramInfoService : BackgroundService
                 try
                 {
                     var dateText = GetStringProperty(program, "date");
-                    if (!DateOnly.TryParse(dateText, out var date))
+                    if (!DateOnly.TryParse(dateText, CultureInfo.InvariantCulture, out var date))
                         continue;
 
                     var title = FormatAtxApiTitle(
@@ -1448,8 +1422,7 @@ public sealed class ProgramInfoService : BackgroundService
                     endAt = nextStartAt;
                 }
 
-                if (endAt <= startAt)
-                    continue;
+                if (endAt <= startAt) { endAt = endAt.AddDays(1); if (endAt <= startAt) continue; }
 
                 programs.Add(new EpgProgram(
                     current.Title!,
@@ -1753,7 +1726,7 @@ public sealed class ProgramInfoService : BackgroundService
         foreach (var name in names)
         {
             if (element.TryGetProperty(name, out var property) &&
-                DateTimeOffset.TryParse(property.GetString(), out value))
+                DateTimeOffset.TryParse(property.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.None, out value))
                 return true;
         }
 
@@ -1783,7 +1756,7 @@ public sealed class ProgramInfoService : BackgroundService
         value = default;
         if (string.IsNullOrWhiteSpace(dateText) || string.IsNullOrWhiteSpace(timeText))
             return false;
-        if (!DateOnly.TryParse(dateText.Trim(), out var date))
+        if (!DateOnly.TryParse(dateText.Trim(), CultureInfo.InvariantCulture, out var date))
             return false;
 
         var parts = timeText.Trim().Split(':', 2);

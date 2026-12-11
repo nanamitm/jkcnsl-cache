@@ -20,9 +20,22 @@ public sealed class EpgStorageService : BackgroundService
         if (programs.Count == 0) return;
         try
         {
+            var rangeStart = programs.Min(p => p.StartAt).ToUnixTimeSeconds();
+            var rangeEnd = programs.Max(p => p.EndAt).ToUnixTimeSeconds();
+
             using var conn = OpenConnection();
             using var tx = conn.BeginTransaction();
+            using (var del = conn.CreateCommand())
+            {
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM epg_programs WHERE channel = $ch AND end_at > $from AND start_at < $to";
+                del.Parameters.AddWithValue("$ch", channel);
+                del.Parameters.AddWithValue("$from", rangeStart);
+                del.Parameters.AddWithValue("$to", rangeEnd);
+                del.ExecuteNonQuery();
+            }
             using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText =
                 "INSERT OR REPLACE INTO epg_programs (channel, title, start_at, end_at, source, genre_code, genre_name) " +
                 "VALUES ($ch, $title, $start, $end, $source, $genre_code, $genre_name)";
@@ -224,7 +237,7 @@ public sealed class EpgStorageService : BackgroundService
     }
 
     private readonly object _schemaLock = new();
-    private bool _schemaReady;
+    private volatile bool _schemaReady;
 
     private SqliteConnection OpenConnection(bool readOnly = false)
     {
@@ -256,21 +269,29 @@ public sealed class EpgStorageService : BackgroundService
             Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
         }.ToString();
         var conn = new SqliteConnection(cs);
-        conn.Open();
-        using (var busyCmd = conn.CreateCommand())
+        try
         {
-            busyCmd.CommandText = "PRAGMA busy_timeout=5000";
-            busyCmd.ExecuteNonQuery();
+            conn.Open();
+            using (var busyCmd = conn.CreateCommand())
+            {
+                busyCmd.CommandText = "PRAGMA busy_timeout=5000";
+                busyCmd.ExecuteNonQuery();
+            }
+            if (!readOnly)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "PRAGMA journal_mode=WAL";
+                cmd.ExecuteNonQuery();
+                cmd.CommandText = "PRAGMA synchronous=NORMAL";
+                cmd.ExecuteNonQuery();
+            }
+            return conn;
         }
-        if (!readOnly)
+        catch
         {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "PRAGMA journal_mode=WAL";
-            cmd.ExecuteNonQuery();
-            cmd.CommandText = "PRAGMA synchronous=NORMAL";
-            cmd.ExecuteNonQuery();
+            conn.Dispose();
+            throw;
         }
-        return conn;
     }
 
     private static void InitSchema(SqliteConnection conn)
