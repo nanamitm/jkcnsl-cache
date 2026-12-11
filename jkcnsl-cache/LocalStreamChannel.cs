@@ -20,6 +20,7 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
     private readonly MetricsService _metrics;
     private readonly TimeSpan _dropStreakReset;
     private readonly ConcurrentDictionary<Guid, LocalClient> _localClients = new();
+    private int _reservedClients;
     private readonly Queue<HistoryMessage> _history = new();
     private readonly object _historyLock = new();
     private long _nextNo;
@@ -57,11 +58,15 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
         {
             using var doc = JsonDocument.Parse(json);
             if (!doc.RootElement.TryGetProperty("type", out var typeElement) ||
+                typeElement.ValueKind != JsonValueKind.String ||
                 typeElement.GetString() != "postComment" ||
-                !doc.RootElement.TryGetProperty("data", out var data))
+                !doc.RootElement.TryGetProperty("data", out var data) ||
+                data.ValueKind != JsonValueKind.Object)
                 return Task.FromResult<ReadOnlyMemory<byte>>(Error("INVALID_REQUEST"));
 
-            var text = data.TryGetProperty("text", out var textElement)
+            if (data.TryGetProperty("text", out var textElement) && textElement.ValueKind != JsonValueKind.String)
+                return Task.FromResult<ReadOnlyMemory<byte>>(Error("INVALID_REQUEST"));
+            var text = data.TryGetProperty("text", out textElement)
                 ? NormalizeComment(textElement.GetString() ?? "")
                 : "";
             if (string.IsNullOrWhiteSpace(text))
@@ -75,7 +80,7 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
                 : 0;
             var mail = BuildMail(data);
             var now = DateTimeOffset.UtcNow;
-            var userId = data.TryGetProperty("localUserId", out var userIdElement)
+            var userId = data.TryGetProperty("localUserId", out var userIdElement) && userIdElement.ValueKind == JsonValueKind.String
                 ? NormalizeUserId(userIdElement.GetString() ?? "")
                 : "";
             if (string.IsNullOrEmpty(userId))
@@ -83,6 +88,7 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
             var chatJson = CreateChatJson(no, vpos, now, userId, mail, text);
             AddHistory(chatJson);
             RecordComment(no);
+            CommentStorage?.TryEnqueue(_channel, chatJson);
             BroadcastLocal(chatJson);
             return Task.FromResult<ReadOnlyMemory<byte>>(Encoding.UTF8.GetBytes(
                 "{\"type\":\"postCommentResult\",\"data\":{\"status\":\"ok\",\"no\":" + no + "}}"));
@@ -96,7 +102,7 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
 
     public override async Task AddClientAndWaitAsync(WebSocket ws, string requestedChannel, CancellationToken ct)
     {
-        if (_maxClients > 0 && ClientCount >= _maxClients)
+        if (!TryReserveChannelSlot())
         {
             Interlocked.Increment(ref _clientLimitRejects);
             _metrics.RecordChannelLimitReject();
@@ -106,6 +112,7 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
 
         if (!_limiter.TryAcquire(_maxTotalClients, out var lease))
         {
+            Interlocked.Decrement(ref _reservedClients);
             Interlocked.Increment(ref _totalLimitRejects);
             _metrics.RecordTotalLimitReject();
             await CloseQuietlyAsync(ws, WebSocketCloseStatus.PolicyViolation, "localstream total client limit");
@@ -114,9 +121,12 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
 
         var client = new LocalClient(Guid.NewGuid(), ws, _queueLimit, _dropDisconnectStreak,
             _dropStreakReset, GetDownstreamThreadId(requestedChannel), _metrics);
-        _localClients[client.Id] = client;
-        foreach (var message in GetHistorySnapshot())
-            client.Enqueue(message);
+        lock (_historyLock)
+        {
+            foreach (var message in _history)
+                client.Enqueue(message);
+            _localClients[client.Id] = client;
+        }
 
         using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var sendTask = SendLoopAsync(client, sessionCts.Token);
@@ -131,14 +141,27 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
         finally
         {
             _localClients.TryRemove(client.Id, out _);
+            Interlocked.Decrement(ref _reservedClients);
             lease?.Dispose();
             client.Complete();
-            // close の応答を待たない（応答しないクライアントでこのセッションが終わらなくなるのを防ぐ）。
-            // cancel より先に送る: 受信待ちの ReceiveAsync をキャンセルすると WebSocket が Aborted になり、
-            // close フレームを送れずにクライアントからは異常切断（1006）に見えてしまう
-            await CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
+            // 送信ループの完了を軽く待ってから close を送る（SendAsync と CloseOutputAsync の競合を防ぐ）
+            try { await Task.WhenAny(sendTask, Task.Delay(500)); } catch { }
+            if (client.TryBeginClose())
+                await CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
             await sessionCts.CancelAsync();
             try { await Task.WhenAll(sendTask, receiveTask); } catch { }
+        }
+    }
+
+    private bool TryReserveChannelSlot()
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref _reservedClients);
+            if (_maxClients > 0 && current >= _maxClients)
+                return false;
+            if (Interlocked.CompareExchange(ref _reservedClients, current + 1, current) == current)
+                return true;
         }
     }
 
@@ -455,7 +478,7 @@ public sealed class LocalStreamChannel : UpstreamChannelBase
             var now = DateTimeOffset.UtcNow;
             lock (_queue)
             {
-                if (now - _lastSentUtc > _dropStreakReset)
+                if (_dropStreak > 0 && now - _lastDropUtc > _dropStreakReset)
                     _dropStreak = 0;
                 _lastSentUtc = now;
             }
