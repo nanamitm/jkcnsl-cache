@@ -820,7 +820,7 @@ function doLogout() {
 }
 
 async function doLogin() {
-  if (userCookie || loginBtn.disabled) return
+  if (userCookie || loginBtn.hasAttribute('disabled')) return
   const email = loginEmail.value.trim()
   const password = loginPassword.value
   if (!email || !password) return
@@ -859,7 +859,7 @@ async function doLogin() {
 }
 
 async function doMfa() {
-  if (otpBtn.disabled) return
+  if (otpBtn.hasAttribute('disabled')) return
   const otp = otpInput.value.trim()
   if (!otp || !pendingMfaToken) return
   otpBtn.textContent = '送信中…'
