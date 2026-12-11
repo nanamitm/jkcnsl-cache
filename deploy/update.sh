@@ -51,6 +51,8 @@ echo "プロジェクト: $PROJECT_CSPROJ"
 echo "配置先: $APP_DIR"
 echo ""
 
+export DEBIAN_FRONTEND=noninteractive
+
 # --- 1. Node.js 確認・フロントエンドビルド ---
 echo "[1/5] フロントエンドビルド中..."
 if ! command -v node &>/dev/null; then
@@ -97,7 +99,6 @@ install_dotnet_sdk() {
     export PATH="/opt/dotnet:$PATH"
     dotnet --info
 }
-export DEBIAN_FRONTEND=noninteractive
 install_dotnet_sdk
 
 PUBLISH_DIR="$(mktemp -d /tmp/jkcnsl-cache-publish.XXXXXX)"
@@ -125,19 +126,20 @@ service_stays_up() {
 }
 
 rollback() {
+    set +e
     echo "直前の版に戻します..." >&2
     systemctl stop "$SERVICE" || true
     if [ -f "$BACKUP_DIR/jkcnsl-cache" ]; then
-        install -o root -g root -m 755 "$BACKUP_DIR/jkcnsl-cache" "$APP_DIR/jkcnsl-cache"
+        install -o root -g root -m 755 "$BACKUP_DIR/jkcnsl-cache" "$APP_DIR/jkcnsl-cache" || true
     fi
     if [ -d "$BACKUP_DIR/wwwroot" ]; then
-        rm -rf "$APP_DIR/wwwroot"
-        cp -rp "$BACKUP_DIR/wwwroot" "$APP_DIR/wwwroot"
+        rm -rf "$APP_DIR/wwwroot" || true
+        cp -rp "$BACKUP_DIR/wwwroot" "$APP_DIR/wwwroot" || true
     fi
     if [ -f "$BACKUP_DIR/jkcnsl-cache.service" ]; then
-        install -o root -g root -m 644 "$BACKUP_DIR/jkcnsl-cache.service" /etc/systemd/system/jkcnsl-cache.service
+        install -o root -g root -m 644 "$BACKUP_DIR/jkcnsl-cache.service" /etc/systemd/system/jkcnsl-cache.service || true
     fi
-    systemctl daemon-reload
+    systemctl daemon-reload || true
     systemctl start "$SERVICE" || true
     if service_stays_up; then
         echo "直前の版で起動しました" >&2
