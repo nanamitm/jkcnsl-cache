@@ -17,7 +17,7 @@ Page {
     readonly property int  totalMins:   1440
 
     // 選択日・放送開始時刻
-    property string selectedDate: Qt.formatDate(new Date(), "yyyy-MM-dd")
+    property string selectedDate: Qt.formatDate(new Date(Date.now() - 5 * 3600 * 1000), "yyyy-MM-dd")
     property int    startHour:    5
 
     // 表示中の放送日の開始・終了時刻 (ms)
@@ -138,7 +138,7 @@ Page {
                 Layout.fillWidth: true
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: root.selectedDate = Qt.formatDate(new Date(), "yyyy-MM-dd")
+                    onClicked: root.selectedDate = Qt.formatDate(new Date(Date.now() - 5 * 3600 * 1000), "yyyy-MM-dd")
                 }
             }
 

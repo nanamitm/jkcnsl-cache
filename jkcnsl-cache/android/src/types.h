@@ -46,6 +46,7 @@ struct ChannelSource {
             {QStringLiteral("viewers"),       viewers},
             {QStringLiteral("totalComments"), totalComments},
             {QStringLiteral("lastResNo"),     lastResNo},
+            {QStringLiteral("isReserved"),    isReserved},
             {QStringLiteral("status"),        status},
             {QStringLiteral("statusText"),    statusText},
             {QStringLiteral("commentable"),   commentable},

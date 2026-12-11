@@ -10,6 +10,7 @@ class ChannelsWsClient : public QObject {
 
 public:
     explicit ChannelsWsClient(QObject *parent = nullptr);
+    ~ChannelsWsClient() override;
     bool isConnected() const { return m_connected; }
 
 public slots:
@@ -33,8 +34,8 @@ private:
     void scheduleReconnect();
     QString buildWsUrl() const;
 
-    QWebSocket m_ws;
     QTimer     m_reconnectTimer;
+    QWebSocket m_ws;
     QString    m_baseUrl;
     bool       m_connected    = false;
     bool       m_shouldConnect = false;

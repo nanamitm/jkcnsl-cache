@@ -12,6 +12,7 @@ class WatchWsClient : public QObject {
 
 public:
     explicit WatchWsClient(QObject *parent = nullptr);
+    ~WatchWsClient() override;
 
     bool    isConnected()   const { return m_connected; }
     bool    isCommentable() const { return m_commentable; }
@@ -49,9 +50,9 @@ private:
     void scheduleReconnect();
     qint64 currentVpos() const;
 
-    QWebSocket m_ws;
     QTimer     m_keepSeatTimer;
     QTimer     m_reconnectTimer;
+    QWebSocket m_ws;
     QString    m_channel;
     QString    m_baseUrl;
     QString    m_userSession;

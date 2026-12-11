@@ -131,7 +131,7 @@ Page {
         Rectangle {
             id: optionsBar
             width: parent.width
-            height: watchWs.connected && optionsVisible ? optionsCol.implicitHeight + 12 : 0
+            height: root.postInputVisible && optionsVisible ? optionsCol.implicitHeight + 12 : 0
             visible: height > 0
             color: root.clr.bg2
             clip: true
@@ -472,7 +472,7 @@ Page {
                 }
             }
 
-            onCountChanged: Qt.callLater(() => positionViewAtEnd())
+            onCountChanged: Qt.callLater(commentList.positionViewAtEnd)
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
         }
 

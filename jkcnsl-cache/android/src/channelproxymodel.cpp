@@ -13,10 +13,12 @@ ChannelProxyModel::ChannelProxyModel(QObject *parent)
     , m_settings(QStringLiteral("jkcnsl"), QStringLiteral("jkcnsl-qt"))
 {
     setDynamicSortFilter(true);
+    setSortRole(ChannelModel::ForceRole);
     loadHidden();
 }
 
 void ChannelProxyModel::setSourceModel(QAbstractItemModel *model) {
+    if (sourceModel() == model) return;
     if (sourceModel()) {
         disconnect(sourceModel(), nullptr, this, nullptr);
     }

@@ -13,7 +13,11 @@ ScheduleService::ScheduleService(QObject *parent)
 {}
 
 void ScheduleService::fetch(const QString &baseUrl, const QString &date) {
-    if (m_loading) return;
+    if (m_activeReply) {
+        m_activeReply->abort();
+        m_activeReply = nullptr;
+    }
+    const quint64 seq = ++m_requestSeq;
     setLoading(true);
     m_error.clear();
     emit errorChanged();
@@ -28,7 +32,10 @@ void ScheduleService::fetch(const QString &baseUrl, const QString &date) {
     QNetworkRequest req(url);
     req.setTransferTimeout(15000);
     auto *reply = m_nam.get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    m_activeReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, seq]() {
+        if (seq != m_requestSeq) { reply->deleteLater(); return; }
+        m_activeReply = nullptr;
         reply->deleteLater();
         setLoading(false);
         if (reply->error() != QNetworkReply::NoError) {

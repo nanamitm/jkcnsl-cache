@@ -15,6 +15,7 @@ class CommentWsClient : public QObject {
 
 public:
     explicit CommentWsClient(QObject *parent = nullptr);
+    ~CommentWsClient() override;
     bool    isConnected() const { return m_connected; }
     QString channel()     const { return m_channel; }
     QVariantList nichanThreads() const { return m_nichanThreads; }
@@ -40,9 +41,9 @@ private:
     void handleNichanThreads(const QJsonObject &message);
     void clearNichanThreads();
 
-    QWebSocket m_ws;
     QVariantList m_nichanThreads;
     QTimer     m_reconnectTimer;
+    QWebSocket m_ws;
     QString    m_channel;
     QString    m_baseUrl;
     bool       m_connected     = false;
