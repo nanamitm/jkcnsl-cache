@@ -1126,7 +1126,7 @@ internal sealed class UploadScheduler : IDisposable
                     await RunOnceAsync("scheduled", _cts.Token);
                     lastRunAt = DateTimeOffset.Now;
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (ex is not OperationCanceledException || !_cts.IsCancellationRequested)
                 {
                     // 想定外の例外でも定期送信を止めない（少し待ってから続ける）
                     _logger.Error("定期送信のスケジュール処理で例外が発生しました。", ex);
@@ -1204,7 +1204,7 @@ internal sealed class UploadScheduler : IDisposable
             _lastCompletedAt = DateTimeOffset.Now;
             _lastMessage = result.Success ? "成功" : "失敗";
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !_cts.IsCancellationRequested)
         {
             _lastCompletedAt = DateTimeOffset.Now;
             _lastMessage = "失敗";
@@ -1763,7 +1763,7 @@ internal static class AppPathResolver
                 var localPath = Path.Combine(current.FullName, "local", "appsettings.json");
                 var logDir = Path.Combine(current.FullName, "logs");
                 var iconPath = Path.Combine(current.FullName, "Assets", "jkcnsl-edcb-epg-uploader.ico");
-                return new AppPaths(appSettingsPath, localPath, logDir, iconPath, Path.Combine(exeDir, "jkcnsl-edcb-epg-uploader.exe"));
+                return new AppPaths(appSettingsPath, localPath, logDir, iconPath, Environment.ProcessPath ?? Path.Combine(exeDir, "jkcnsl-edcb-epg-uploader.exe"));
             }
 
             current = current.Parent;

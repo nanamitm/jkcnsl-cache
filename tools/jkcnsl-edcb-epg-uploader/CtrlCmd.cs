@@ -685,34 +685,49 @@ namespace EpgTimer
                 {
                     return ErrCode.CMD_ERR_CONNECT;
                 }
+                catch (UnauthorizedAccessException)
+                {
+                    return ErrCode.CMD_ERR_CONNECT;
+                }
                 // 接続
                 using (var pipe = new System.IO.Pipes.NamedPipeClientStream(pipeName))
                 {
-                    pipe.Connect(0);
-                    // 送信
-                    var head = new byte[8];
-                    BitConverter.GetBytes((uint)param).CopyTo(head, 0);
-                    BitConverter.GetBytes((uint)(send == null ? 0 : send.Length)).CopyTo(head, 4);
-                    pipe.Write(head, 0, 8);
-                    if (send != null && send.Length != 0)
+                    try
                     {
-                        send.Close();
-                        byte[] data = send.ToArray();
-                        pipe.Write(data, 0, data.Length);
+                        pipe.Connect(Math.Min(connectTimeOut, 1000));
+                        // 送信
+                        var head = new byte[8];
+                        BitConverter.GetBytes((uint)param).CopyTo(head, 0);
+                        BitConverter.GetBytes((uint)(send == null ? 0 : send.Length)).CopyTo(head, 4);
+                        pipe.Write(head, 0, 8);
+                        if (send != null && send.Length != 0)
+                        {
+                            send.Close();
+                            byte[] data = send.ToArray();
+                            pipe.Write(data, 0, data.Length);
+                        }
+                        // 受信
+                        if (ReadAll(pipe, head, 0, 8) != 8)
+                        {
+                            return ErrCode.CMD_ERR_DISCONNECT;
+                        }
+                        uint resParam = BitConverter.ToUInt32(head, 0);
+                        var resData = new byte[BitConverter.ToUInt32(head, 4)];
+                        if (ReadAll(pipe, resData, 0, resData.Length) != resData.Length)
+                        {
+                            return ErrCode.CMD_ERR_DISCONNECT;
+                        }
+                        res = new MemoryStream(resData, false);
+                        return Enum.IsDefined(typeof(ErrCode), resParam) ? (ErrCode)resParam : ErrCode.CMD_ERR;
                     }
-                    // 受信
-                    if (ReadAll(pipe, head, 0, 8) != 8)
+                    catch (TimeoutException)
+                    {
+                        return ErrCode.CMD_ERR_TIMEOUT;
+                    }
+                    catch (IOException)
                     {
                         return ErrCode.CMD_ERR_DISCONNECT;
                     }
-                    uint resParam = BitConverter.ToUInt32(head, 0);
-                    var resData = new byte[BitConverter.ToUInt32(head, 4)];
-                    if (ReadAll(pipe, resData, 0, resData.Length) != resData.Length)
-                    {
-                        return ErrCode.CMD_ERR_DISCONNECT;
-                    }
-                    res = new MemoryStream(resData, false);
-                    return Enum.IsDefined(typeof(ErrCode), resParam) ? (ErrCode)resParam : ErrCode.CMD_ERR;
                 }
             }
         }
@@ -736,37 +751,68 @@ namespace EpgTimer
                 {
                     try
                     {
-                        tcp.Connect(ip, (int)port);
+                        var connectTask = tcp.ConnectAsync(ip, (int)port);
+                        if (!connectTask.Wait(connectTimeOut))
+                        {
+                            return ErrCode.CMD_ERR_TIMEOUT;
+                        }
+                        connectTask.GetAwaiter().GetResult();
+                    }
+                    catch (AggregateException ex) when (ex.InnerException is System.Net.Sockets.SocketException)
+                    {
+                        return ErrCode.CMD_ERR_CONNECT;
                     }
                     catch (System.Net.Sockets.SocketException)
                     {
                         return ErrCode.CMD_ERR_CONNECT;
                     }
-                    using (System.Net.Sockets.NetworkStream ns = tcp.GetStream())
+                    tcp.SendTimeout = connectTimeOut;
+                    tcp.ReceiveTimeout = connectTimeOut;
+                    try
                     {
-                        // 送信
-                        var head = new byte[8 + (send == null ? 0 : send.Length)];
-                        BitConverter.GetBytes((uint)param).CopyTo(head, 0);
-                        BitConverter.GetBytes((uint)(send == null ? 0 : send.Length)).CopyTo(head, 4);
-                        if (send != null && send.Length != 0)
+                        using (System.Net.Sockets.NetworkStream ns = tcp.GetStream())
                         {
-                            send.Close();
-                            send.ToArray().CopyTo(head, 8);
+                            // 送信
+                            var head = new byte[8 + (send == null ? 0 : send.Length)];
+                            BitConverter.GetBytes((uint)param).CopyTo(head, 0);
+                            BitConverter.GetBytes((uint)(send == null ? 0 : send.Length)).CopyTo(head, 4);
+                            if (send != null && send.Length != 0)
+                            {
+                                send.Close();
+                                send.ToArray().CopyTo(head, 8);
+                            }
+                            ns.Write(head, 0, head.Length);
+                            // 受信
+                            if (ReadAll(ns, head, 0, 8) != 8)
+                            {
+                                return ErrCode.CMD_ERR_DISCONNECT;
+                            }
+                            uint resParam = BitConverter.ToUInt32(head, 0);
+                            var resData = new byte[BitConverter.ToUInt32(head, 4)];
+                            if (ReadAll(ns, resData, 0, resData.Length) != resData.Length)
+                            {
+                                return ErrCode.CMD_ERR_DISCONNECT;
+                            }
+                            res = new MemoryStream(resData, false);
+                            return Enum.IsDefined(typeof(ErrCode), resParam) ? (ErrCode)resParam : ErrCode.CMD_ERR;
                         }
-                        ns.Write(head, 0, head.Length);
-                        // 受信
-                        if (ReadAll(ns, head, 0, 8) != 8)
-                        {
-                            return ErrCode.CMD_ERR_DISCONNECT;
-                        }
-                        uint resParam = BitConverter.ToUInt32(head, 0);
-                        var resData = new byte[BitConverter.ToUInt32(head, 4)];
-                        if (ReadAll(ns, resData, 0, resData.Length) != resData.Length)
-                        {
-                            return ErrCode.CMD_ERR_DISCONNECT;
-                        }
-                        res = new MemoryStream(resData, false);
-                        return Enum.IsDefined(typeof(ErrCode), resParam) ? (ErrCode)resParam : ErrCode.CMD_ERR;
+                    }
+                    catch (IOException ex) when (ex.InnerException is System.Net.Sockets.SocketException sockEx &&
+                        sockEx.SocketErrorCode == System.Net.Sockets.SocketError.TimedOut)
+                    {
+                        return ErrCode.CMD_ERR_TIMEOUT;
+                    }
+                    catch (System.Net.Sockets.SocketException sockEx) when (sockEx.SocketErrorCode == System.Net.Sockets.SocketError.TimedOut)
+                    {
+                        return ErrCode.CMD_ERR_TIMEOUT;
+                    }
+                    catch (IOException)
+                    {
+                        return ErrCode.CMD_ERR_DISCONNECT;
+                    }
+                    catch (System.Net.Sockets.SocketException)
+                    {
+                        return ErrCode.CMD_ERR_DISCONNECT;
                     }
                 }
             }
