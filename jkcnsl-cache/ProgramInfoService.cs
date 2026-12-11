@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Net;
@@ -459,14 +460,13 @@ public sealed class ProgramInfoService : BackgroundService
         foreach (var (jkId, programs) in newEpgPrograms)
             _epgStorage.SavePrograms(jkId, programs);
 
-        // 外部インポート番組はロック外で SQLite から読み込み、ロック内はメモリ合成のみに留める
-        var importedOverlay = _epgStorage.QueryImportedPrograms(
-            CreateBroadcastBoundary(broadcastDate),
-            CreateBroadcastBoundary(broadcastDate.AddDays(2)));
-
         lock (_lock)
         {
-            ApplyImportedProgramsMap(newEpgPrograms, importedOverlay);
+            // 外部インポートの反映は、差し替えと同じロックの中で DB から読む。
+            // ロックの外で読むと、その後に届いたインポート（メモリへの反映）が差し替えで消えてしまう。
+            OverlayImportedPrograms(newEpgPrograms,
+                CreateBroadcastBoundary(broadcastDate),
+                CreateBroadcastBoundary(broadcastDate.AddDays(2)));
 
             _epgPrograms.Clear();
             foreach (var (jkId, programs) in newEpgPrograms)
@@ -2087,8 +2087,8 @@ public sealed class ProgramInfoService : BackgroundService
     public static object? ToApiProgram(ProgramInfo? program) => program == null ? null : new
     {
         title = program.Title,
-        startAt = TimeZoneInfo.ConvertTime(program.StartAt, _timeZone).ToString("yyyy-MM-ddTHH:mm:sszzz"),
-        endAt = TimeZoneInfo.ConvertTime(program.EndAt, _timeZone).ToString("yyyy-MM-ddTHH:mm:sszzz"),
+        startAt = program.StartAt.ToString("yyyy-MM-ddTHH:mm:sszzz"),
+        endAt = program.EndAt.ToString("yyyy-MM-ddTHH:mm:sszzz"),
         source = program.Source,
         genreCode = program.GenreCode,
         genreName = program.GenreName,
@@ -2099,8 +2099,8 @@ public sealed class ProgramInfoService : BackgroundService
     private static object ToApiEpgProgram(EpgProgram program) => new
     {
         title = program.Title,
-        startAt = TimeZoneInfo.ConvertTime(program.StartAt, _timeZone).ToString("yyyy-MM-ddTHH:mm:sszzz"),
-        endAt = TimeZoneInfo.ConvertTime(program.EndAt, _timeZone).ToString("yyyy-MM-ddTHH:mm:sszzz"),
+        startAt = program.StartAt.ToString("yyyy-MM-ddTHH:mm:sszzz"),
+        endAt = program.EndAt.ToString("yyyy-MM-ddTHH:mm:sszzz"),
         source = program.Source,
         genreCode = program.GenreCode,
         genreName = program.GenreName,
