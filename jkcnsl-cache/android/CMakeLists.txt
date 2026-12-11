@@ -107,14 +107,13 @@ if(ANDROID)
         QT_ANDROID_COMPILE_SDK_VERSION 36
         QT_ANDROID_SDK_BUILD_TOOLS_REVISION 36.0.0
     )
+    # QT_ANDROID_SIGN_APK は target プロパティではなく CMake 変数。ON にすると androiddeployqt に --sign が付き、
+    # Gradle が作った未署名 APK を zipalign してから apksigner で署名する。キーストアと各パスワードは
+    # ビルド時の環境変数 QT_ANDROID_KEYSTORE_PATH / _ALIAS / _STORE_PASS / _KEY_PASS から読まれる。
+    # このとき Gradle 側（build.gradle の signingConfig）でも署名すると、androiddeployqt が探す
+    # *-release-unsigned.apk ができずに APK のコピーで失敗する（終了コード 20）ので、併用しないこと
     if(CMAKE_BUILD_TYPE STREQUAL "Release" AND DEFINED ENV{QT_ANDROID_KEYSTORE_PATH})
-        set_target_properties(jkcnsl-qt PROPERTIES
-            QT_ANDROID_SIGN_APK TRUE
-            QT_ANDROID_KEYSTORE_PATH $ENV{QT_ANDROID_KEYSTORE_PATH}
-            QT_ANDROID_KEYSTORE_ALIAS $ENV{QT_ANDROID_KEYSTORE_ALIAS}
-            QT_ANDROID_KEYSTORE_STORE_PASS $ENV{QT_ANDROID_KEYSTORE_STORE_PASS}
-            QT_ANDROID_KEYSTORE_KEY_PASS $ENV{QT_ANDROID_KEYSTORE_KEY_PASS}
-        )
+        set(QT_ANDROID_SIGN_APK ON)
     endif()
     add_android_openssl_libraries(jkcnsl-qt)
 endif()

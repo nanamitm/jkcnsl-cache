@@ -262,10 +262,6 @@ jobs:
           export QT_ANDROID_KEYSTORE_ALIAS="$ANDROID_KEY_ALIAS"
           export QT_ANDROID_KEYSTORE_STORE_PASS="$ANDROID_STORE_PASSWORD"
           export QT_ANDROID_KEYSTORE_KEY_PASS="$ANDROID_KEY_PASSWORD"
-          export ANDROID_storeFile="$ANDROID_KEYSTORE_PATH"
-          export ANDROID_storePassword="$ANDROID_STORE_PASSWORD"
-          export ANDROID_keyAlias="$ANDROID_KEY_ALIAS"
-          export ANDROID_keyPassword="$ANDROID_KEY_PASSWORD"
           cmake -S jkcnsl-cache/android -B build-android -G Ninja -Wno-dev \
             "-DCMAKE_TOOLCHAIN_FILE=${QT_ROOT_DIR}/lib/cmake/Qt6/qt.toolchain.cmake" \
             "-DQT_HOST_PATH=${QT_HOST_PATH}" \
@@ -282,53 +278,25 @@ jobs:
           export QT_ANDROID_KEYSTORE_ALIAS="$ANDROID_KEY_ALIAS"
           export QT_ANDROID_KEYSTORE_STORE_PASS="$ANDROID_STORE_PASSWORD"
           export QT_ANDROID_KEYSTORE_KEY_PASS="$ANDROID_KEY_PASSWORD"
-          export ANDROID_storeFile="$ANDROID_KEYSTORE_PATH"
-          export ANDROID_storePassword="$ANDROID_STORE_PASSWORD"
-          export ANDROID_keyAlias="$ANDROID_KEY_ALIAS"
-          export ANDROID_keyPassword="$ANDROID_KEY_PASSWORD"
-
-          set +e
+          # 署名は androiddeployqt（--sign）が行う。Gradle 側の署名用環境変数（ANDROID_storeFile など）は渡さない。
+          # 渡すと Gradle が署名済み APK を出し、androiddeployqt が未署名 APK を見つけられずに失敗する
           cmake --build build-android --target apk
-          build_exit=$?
-          set -e
-
-          # androiddeployqt は Gradle が release APK を作り終えたあとでも 0 以外で終わることがある（96000e5）。
-          # そのときだけ、release の出力フォルダに APK があることを条件に続行する
-          if [ "$build_exit" -ne 0 ]; then
-            if find build-android/android-build/build/outputs/apk/release -name '*.apk' 2>/dev/null | grep -q .; then
-              echo "::warning::cmake --build exited with ${build_exit}, but Gradle produced a release APK. Continuing."
-            else
-              echo "APK build failed and no release APK was produced." >&2
-              exit "$build_exit"
-            fi
-          fi
 
       - name: Prepare APK artifact
         run: |
           ref="${GITHUB_REF_NAME//[^A-Za-z0-9._-]/-}"
           APK_NAME="jkcnsl-${ref}-android-arm64.apk"
 
-          src="$(find build-android/android-build/build/outputs/apk/release -name '*.apk' | head -1)"
-          if [ -z "$src" ]; then
-            echo "Release APK was not found." >&2
+          # androiddeployqt が署名して --apk に出したもの
+          src="build-android/android-build/jkcnsl-qt.apk"
+          if [ ! -f "$src" ]; then
+            echo "Signed APK was not found: $src" >&2
             find build-android -name '*.apk' -print
             exit 1
           fi
 
-          apksigner="${ANDROID_SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}/apksigner"
-          if ! "$apksigner" verify --verbose "$src"; then
-            "$apksigner" sign \
-              --ks "$ANDROID_KEYSTORE_PATH" \
-              --ks-pass env:ANDROID_STORE_PASSWORD \
-              --ks-key-alias "$ANDROID_KEY_ALIAS" \
-              --key-pass env:ANDROID_KEY_PASSWORD \
-              --out "${APK_NAME}" \
-              "$src"
-          else
-            cp "$src" "${APK_NAME}"
-          fi
-
-          "$apksigner" verify --verbose "${APK_NAME}"
+          cp "$src" "${APK_NAME}"
+          "${ANDROID_SDK_ROOT}/build-tools/${BUILD_TOOLS_VERSION}/apksigner" verify --verbose "${APK_NAME}"
           echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
 
       - name: Remove signing keystore
