@@ -162,8 +162,12 @@ func main() {
 		} else if warmup > 0 {
 			waitWarmup(ctx, warmup, &m, started, ticker)
 		}
-		m.resetMeasurement()
-		started = time.Now()
+		if ctx.Err() != nil {
+			cancel()
+		} else {
+			m.resetMeasurement()
+			started = time.Now()
+		}
 		go func() {
 			timer := time.NewTimer(duration)
 			defer timer.Stop()
@@ -325,8 +329,10 @@ func runPoster(
 		defer writeMu.Unlock()
 		return conn.WriteJSON(v)
 	}
+	posterCtx, posterCancel := context.WithCancel(ctx)
+	defer posterCancel()
 	go func() {
-		<-ctx.Done()
+		<-posterCtx.Done()
 		_ = conn.Close()
 	}()
 
@@ -349,7 +355,7 @@ func runPoster(
 		return
 	}
 	if keepIntervalSec > 0 {
-		go runWatchKeepSeat(ctx, keepIntervalSec, writeJSON)
+		go runWatchKeepSeat(posterCtx, keepIntervalSec, writeJSON)
 	}
 	sendReady(true)
 
@@ -400,15 +406,22 @@ func runPoster(
 				"font":     "defont",
 			},
 		}); err != nil {
-			log.Printf("post client=%d write failed: %v", id, err)
-			m.postFailed.Add(1)
+			if ctx.Err() == nil {
+				log.Printf("post client=%d write failed: %v", id, err)
+				m.posted.Add(1)
+				m.postFailed.Add(1)
+			}
 			return
 		}
 		m.posted.Add(1)
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		_, data, err := conn.ReadMessage()
+		_ = conn.SetReadDeadline(time.Time{})
 		if err != nil {
-			log.Printf("post client=%d response read failed: %v", id, err)
-			m.postFailed.Add(1)
+			if ctx.Err() == nil {
+				log.Printf("post client=%d response read failed: %v", id, err)
+				m.postFailed.Add(1)
+			}
 			return
 		}
 		var msg watchMessage
@@ -437,7 +450,9 @@ func runWatchKeepSeat(ctx context.Context, keepIntervalSec int, writeJSON func(a
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = writeJSON(map[string]any{"type": "keepSeat"})
+			if err := writeJSON(map[string]any{"type": "keepSeat"}); err != nil {
+				return
+			}
 		}
 	}
 }
