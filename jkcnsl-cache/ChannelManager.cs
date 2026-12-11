@@ -39,6 +39,7 @@ public class ChannelManager
             AutomaticDecompression = System.Net.DecompressionMethods.All,
             UseCookies = false,
         });
+        client.Timeout = TimeSpan.FromSeconds(10);
         client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0");
         client.DefaultRequestHeaders.Add("Accept", "*/*");
         return client;
@@ -199,27 +200,50 @@ public class ChannelManager
             var nicovideoPostInterval = TimeSpan.FromMilliseconds(Math.Max(0,
                 _config.GetValue<int>("CacheServer:NicovideoPostIntervalMilliseconds", 500)));
             DateTimeOffset lastNicovideoPostUtc = DateTimeOffset.MinValue;
+            const int maxWatchMessageBytes = 65536;
             try
             {
-                var r = await ReceiveWatchAsync(ws, buf, watchIdleTimeout, ct);
-                if (r.MessageType == WebSocketMessageType.Close)
+                using var initStream = new MemoryStream();
+                while (true)
                 {
-                    await UpstreamChannelBase.CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
-                    return;
-                }
-                try
-                {
-                    using var doc = JsonDocument.Parse(buf.AsMemory(0, r.Count));
-                    if (doc.RootElement.TryGetProperty("data", out var data))
+                    var r = await ReceiveWatchAsync(ws, buf, watchIdleTimeout, ct);
+                    if (r.MessageType == WebSocketMessageType.Close)
                     {
-                        if (data.TryGetProperty("room", out var room) &&
-                            room.TryGetProperty("commentable", out var cp))
-                            commentable = cp.GetBoolean();
-                        if (data.TryGetProperty("cookie", out var ck))
-                            clientCookie = ck.GetString();
+                        await UpstreamChannelBase.CloseQuietlyAsync(ws, WebSocketCloseStatus.NormalClosure, "");
+                        return;
                     }
+                    if (r.MessageType != WebSocketMessageType.Text)
+                    {
+                        initStream.SetLength(0);
+                        if (r.EndOfMessage) break;
+                        continue;
+                    }
+                    if (initStream.Length + r.Count > maxWatchMessageBytes)
+                    {
+                        _logger.LogWarning("[{Ch}] watch 初期メッセージサイズ上限超過のため切断します", channel);
+                        await UpstreamChannelBase.CloseQuietlyAsync(ws, WebSocketCloseStatus.MessageTooBig, "message too big");
+                        return;
+                    }
+                    initStream.Write(buf, 0, r.Count);
+                    if (r.EndOfMessage) break;
                 }
-                catch { }
+                if (initStream.Length > 0)
+                {
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(initStream.GetBuffer().AsMemory(0, (int)initStream.Length));
+                        if (doc.RootElement.TryGetProperty("data", out var data))
+                        {
+                            if (data.TryGetProperty("room", out var room) &&
+                                room.TryGetProperty("commentable", out var cp) &&
+                                (cp.ValueKind == JsonValueKind.True || cp.ValueKind == JsonValueKind.False))
+                                commentable = cp.GetBoolean();
+                            if (data.TryGetProperty("cookie", out var ck) && ck.ValueKind == JsonValueKind.String)
+                                clientCookie = ck.GetString();
+                        }
+                    }
+                    catch { }
+                }
             }
             catch (TimeoutException)
             {
@@ -230,11 +254,10 @@ public class ChannelManager
             catch (OperationCanceledException) { return; }
 
             // seat → serverTime → room の順に応答
-            if (isLocalStream || upstream.IsLocalFallbackActive)
-                commentable = true;
+            var initialCommentable = commentable || isLocalStream || upstream.IsLocalFallbackActive;
 
             _logger.LogDebug("[{Ch}] watch接続 commentable={C} vposBase={V}",
-                channel, commentable, vposBase);
+                channel, initialCommentable, vposBase);
             await SendTextAsync(ws, $$$"""{"type":"seat","data":{"keepIntervalSec":{{{watchKeepIntervalSec}}}}}""", ct);
             await SendTextAsync(ws, $$$"""{"type":"serverTime","data":{"currentMs":"{{{now}}}"}}""", ct);
             await SendTextAsync(ws,
@@ -259,7 +282,6 @@ public class ChannelManager
                         msgStream.SetLength(0);
                         continue;
                     }
-                    const int maxWatchMessageBytes = 65536;
                     if (msgStream.Length + result.Count > maxWatchMessageBytes)
                     {
                         _logger.LogWarning("[{Ch}] watch メッセージサイズ上限超過のため切断します", channel);
@@ -294,8 +316,6 @@ public class ChannelManager
                         try
                         {
                             var isLocalPostTarget = isLocalStream || postUpstream.IsLocalFallbackActive;
-                            if (isLocalPostTarget)
-                                commentable = true;
                             if (isLocalPostTarget && DateTimeOffset.UtcNow - lastLocalPostUtc < localPostInterval)
                             {
                                 await ws.SendAsync(
@@ -313,7 +333,7 @@ public class ChannelManager
                                 continue;
                             }
 
-                            if (!commentable)
+                            if (!commentable && !isLocalPostTarget)
                             {
                                 _logger.LogWarning("[{Ch}] commentable=false のため投稿を拒否", channel);
                                 _metrics.RecordPostResult("COMMENT_POST_NOT_ALLOWED");
@@ -734,31 +754,47 @@ public class ChannelManager
     }
 
     // per-client NicoNico watch セッションを使って postComment を転送
+    private static bool IsValidHeaderValue(string value)
+    {
+        foreach (var ch in value)
+        {
+            if (ch < 0x20 || ch > 0x7E)
+                return false;
+        }
+        return true;
+    }
+
     private static async Task<ReadOnlyMemory<byte>> PostViaNicovideoAsync(
         string watchTarget, string cookie, ReadOnlyMemory<byte> postJson,
         ILogger logger, string channel, CancellationToken ct)
     {
-        // watch URL をスクレイピング（cookie 付きで user-specific token を取得）
-        var watchUrl = await ScrapeNicoWatchUrlAsync(watchTarget, cookie, ct);
-        if (watchUrl == null)
+        if (!IsValidHeaderValue(cookie))
         {
-            logger.LogWarning("[{Ch}] watch URL の取得に失敗しました", channel);
+            logger.LogWarning("[{Ch}] 不正な文字を含む Cookie のため投稿を拒否しました", channel);
             return "{\"type\":\"error\",\"data\":{\"code\":\"COMMENT_POST_NOT_ALLOWED\"}}"u8.ToArray();
         }
 
-        using var watchWs = new ClientWebSocket();
-        watchWs.Options.SetRequestHeader("User-Agent", "Mozilla/5.0");
-        watchWs.Options.SetRequestHeader("Origin", "https://live.nicovideo.jp");
-        watchWs.Options.SetRequestHeader("Cache-Control", "no-cache");
-        watchWs.Options.SetRequestHeader("Sec-Fetch-Dest", "empty");
-        watchWs.Options.SetRequestHeader("Sec-Fetch-Mode", "websocket");
-        watchWs.Options.SetRequestHeader("Sec-Fetch-Site", "same-site");
-        watchWs.Options.SetRequestHeader("Cookie", cookie);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
 
         try
         {
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+            // watch URL をスクレイピング（cookie 付きで user-specific token を取得）
+            var watchUrl = await ScrapeNicoWatchUrlAsync(watchTarget, cookie, timeoutCts.Token);
+            if (watchUrl == null)
+            {
+                logger.LogWarning("[{Ch}] watch URL の取得に失敗しました", channel);
+                return "{\"type\":\"error\",\"data\":{\"code\":\"COMMENT_POST_NOT_ALLOWED\"}}"u8.ToArray();
+            }
+
+            using var watchWs = new ClientWebSocket();
+            watchWs.Options.SetRequestHeader("User-Agent", "Mozilla/5.0");
+            watchWs.Options.SetRequestHeader("Origin", "https://live.nicovideo.jp");
+            watchWs.Options.SetRequestHeader("Cache-Control", "no-cache");
+            watchWs.Options.SetRequestHeader("Sec-Fetch-Dest", "empty");
+            watchWs.Options.SetRequestHeader("Sec-Fetch-Mode", "websocket");
+            watchWs.Options.SetRequestHeader("Sec-Fetch-Site", "same-site");
+            watchWs.Options.SetRequestHeader("Cookie", cookie);
 
             await watchWs.ConnectAsync(new Uri(watchUrl), timeoutCts.Token);
             await SendWsTextAsync(watchWs,
@@ -823,7 +859,7 @@ public class ChannelManager
                     return buf.AsMemory(0, msgCount).ToArray();
             }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return "{\"type\":\"error\",\"data\":{\"code\":\"TIMEOUT\"}}"u8.ToArray();
         }

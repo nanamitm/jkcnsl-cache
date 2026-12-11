@@ -32,7 +32,7 @@ public sealed class UpstreamChannel : UpstreamChannelBase
     private readonly Channel<PostRequest> _postChannel =
         Channel.CreateBounded<PostRequest>(new BoundedChannelOptions(8)
             { FullMode = BoundedChannelFullMode.Wait });
-    private TaskCompletionSource<ReadOnlyMemory<byte>>? _pendingPostTcs;
+    private PostRequest? _pendingPost;
 
     private sealed record PostRequest(
         byte[] Json,
@@ -50,13 +50,13 @@ public sealed class UpstreamChannel : UpstreamChannelBase
         var tcs = new TaskCompletionSource<ReadOnlyMemory<byte>>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
-        await _postChannel.Writer.WriteAsync(new PostRequest(json.ToArray(), tcs, timeoutCts.Token),
-            timeoutCts.Token);
-        // キューに入れる直前にローカル待避へ切り替わっていたら、取り残さないよう自分で処理する
-        if (IsLocalFallbackActive)
-            await DrainQueuedPostsToLocalAsync();
         try
         {
+            await _postChannel.Writer.WriteAsync(new PostRequest(json.ToArray(), tcs, timeoutCts.Token),
+                timeoutCts.Token);
+            // キューに入れる直前にローカル待避へ切り替わっていたら、取り残さないよう自分で処理する
+            if (IsLocalFallbackActive)
+                await DrainQueuedPostsToLocalAsync();
             return await tcs.Task.WaitAsync(timeoutCts.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -96,11 +96,11 @@ public sealed class UpstreamChannel : UpstreamChannelBase
     protected override async Task ConnectAndReceiveAsync(CancellationToken ct)
     {
         // 前回の接続がキャンセルされた際に未完了のままになった投稿を破棄する
-        if (_pendingPostTcs != null)
+        if (_pendingPost != null)
         {
-            _pendingPostTcs.TrySetResult(
+            _pendingPost.Tcs.TrySetResult(
                 "{\"type\":\"error\",\"data\":{\"code\":\"CONNECTION_LOST\"}}"u8.ToArray());
-            _pendingPostTcs = null;
+            _pendingPost = null;
         }
 
         try
@@ -126,22 +126,40 @@ public sealed class UpstreamChannel : UpstreamChannelBase
         Task<WebSocketReceiveResult>? commentRecvTask = null;
         Task keepSeatTask = Task.Delay(state.KeepSeatIntervalMs, ct);
         Task? postWaitTask = null;
+        Task? pendingPostTimeoutTask = null;
 
         while (!ct.IsCancellationRequested && watchWs.State == WebSocketState.Open)
         {
+            if (_pendingPost != null && _pendingPost.IsCanceled)
+            {
+                _pendingPost = null;
+                pendingPostTimeoutTask = null;
+            }
+            if (_pendingPost == null)
+                pendingPostTimeoutTask = null;
+
             watchRecvTask ??= watchWs.ReceiveAsync(
                 new ArraySegment<byte>(watchBuf, watchCount, watchBuf.Length - watchCount), ct);
             if (state.CommentConnected)
                 commentRecvTask ??= commentWs.ReceiveAsync(
                     new ArraySegment<byte>(commentBuf, commentCount, commentBuf.Length - commentCount), ct);
             // 投稿待ちがなければ次のキューエントリを待つ
-            if (postWaitTask == null && _pendingPostTcs == null)
+            if (postWaitTask == null && _pendingPost == null)
                 postWaitTask = _postChannel.Reader.WaitToReadAsync(ct).AsTask();
 
             var tasks = new List<Task> { watchRecvTask, keepSeatTask };
             if (commentRecvTask != null) tasks.Add(commentRecvTask);
             if (postWaitTask != null) tasks.Add(postWaitTask);
+            if (pendingPostTimeoutTask != null) tasks.Add(pendingPostTimeoutTask);
             var completed = await Task.WhenAny(tasks);
+
+            if (completed == pendingPostTimeoutTask)
+            {
+                pendingPostTimeoutTask = null;
+                if (_pendingPost?.IsCanceled == true)
+                    _pendingPost = null;
+                continue;
+            }
 
             if (completed == postWaitTask)
             {
@@ -150,7 +168,8 @@ public sealed class UpstreamChannel : UpstreamChannelBase
                 {
                     if (req.IsCanceled)
                         continue;
-                    _pendingPostTcs = req.Tcs;
+                    _pendingPost = req;
+                    pendingPostTimeoutTask = WaitForCancellationAsync(req.TimeoutToken);
                     await watchWs.SendAsync(req.Json, WebSocketMessageType.Text, true, ct);
                 }
                 continue;
@@ -207,19 +226,25 @@ public sealed class UpstreamChannel : UpstreamChannelBase
         }
 
         // 接続断時: 待機中の投稿にエラーを返す
-        _pendingPostTcs?.TrySetResult(
+        _pendingPost?.Tcs.TrySetResult(
             "{\"type\":\"error\",\"data\":{\"code\":\"CONNECTION_LOST\"}}"u8.ToArray());
-        _pendingPostTcs = null;
-        SetLocalFallbackActive(true);
-        await DrainQueuedPostsToLocalAsync();
+        _pendingPost = null;
+        if (!ct.IsCancellationRequested)
+        {
+            SetLocalFallbackActive(true);
+            await DrainQueuedPostsToLocalAsync();
+        }
         }
         catch
         {
-            _pendingPostTcs?.TrySetResult(
+            _pendingPost?.Tcs.TrySetResult(
                 "{\"type\":\"error\",\"data\":{\"code\":\"CONNECTION_LOST\"}}"u8.ToArray());
-            _pendingPostTcs = null;
-            SetLocalFallbackActive(true);
-            await DrainQueuedPostsToLocalAsync();
+            _pendingPost = null;
+            if (!ct.IsCancellationRequested)
+            {
+                SetLocalFallbackActive(true);
+                await DrainQueuedPostsToLocalAsync();
+            }
             throw;
         }
     }
@@ -246,8 +271,8 @@ public sealed class UpstreamChannel : UpstreamChannelBase
         {
             case "postCommentResult":
             case "error":
-                _pendingPostTcs?.TrySetResult(buf.AsSpan(0, count).ToArray());
-                _pendingPostTcs = null;
+                _pendingPost?.Tcs.TrySetResult(buf.AsSpan(0, count).ToArray());
+                _pendingPost = null;
                 break;
 
             case "ping":
@@ -280,7 +305,27 @@ public sealed class UpstreamChannel : UpstreamChannelBase
                     Interlocked.Exchange(ref _upstreamVposBaseTicks, vbt.UtcTicks);
                 await commentWs.ConnectAsync(new Uri(commentUri), ct);
                 SetLocalFallbackActive(false);
-                var openMsg = $$$"""[{"ping":{"content":"rs: 0"}},{"ping":{"content":"ps: 0"}},{"thread":{"thread":"{{{threadId}}}","threadkey":"{{{postKey}}}","user_id":"guest","nicoru":0,"res_from":-10,"scores":1,"version":"20061206","with_global":1}},{"ping":{"content":"pf: 0"}},{"ping":{"content":"rf: 0"}}]""";
+                var openMsg = JsonSerializer.Serialize(new object[]
+                {
+                    new { ping = new { content = "rs: 0" } },
+                    new { ping = new { content = "ps: 0" } },
+                    new
+                    {
+                        thread = new
+                        {
+                            thread = threadId ?? _channel,
+                            threadkey = postKey,
+                            user_id = "guest",
+                            nicoru = 0,
+                            res_from = -10,
+                            scores = 1,
+                            version = "20061206",
+                            with_global = 1
+                        }
+                    },
+                    new { ping = new { content = "pf: 0" } },
+                    new { ping = new { content = "rf: 0" } }
+                });
                 await SendTextAsync(commentWs, openMsg, ct);
                 state.CommentConnected = true;
                 _logger.LogInformation("[{Channel}] コメントセッション接続完了", _channel);
@@ -477,5 +522,13 @@ public sealed class UpstreamChannel : UpstreamChannelBase
     {
         public bool CommentConnected { get; set; }
         public int KeepSeatIntervalMs { get; set; } = 60_000;
+    }
+
+    private static Task WaitForCancellationAsync(CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return Task.CompletedTask;
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        token.Register(static state => ((TaskCompletionSource)state!).TrySetResult(), tcs);
+        return tcs.Task;
     }
 }
