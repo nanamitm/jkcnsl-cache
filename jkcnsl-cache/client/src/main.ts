@@ -22,6 +22,7 @@ import {
   formatJst,
   formatCountdown,
   addDays,
+  shouldRefreshSchedule,
   applyStreamState,
 } from './clientLogic'
 
@@ -49,6 +50,7 @@ type ViewMode = 'watch' | 'schedule'
 let viewMode: ViewMode = 'watch'
 let schedule: ScheduleResponse | null = null
 let scheduleLoading = false
+let scheduleRefreshQueued = false
 let scheduleFetchEpoch = 0
 let schedulePendingDate: string | null = null
 let scheduleSelectedDate: string | null = null
@@ -1000,8 +1002,7 @@ function handleChannelsStreamMessage(message: ChannelsStreamMessage) {
     applyChannelStats(message.channels)
   } else if (message.type === 'programs') {
     applyChannelPrograms(message.channels)
-    if (viewMode === 'schedule' && scheduleSelectedDate == null)
-      fetchSchedule()
+    refreshSchedule('programs')
   }
   renderChannelList()
   updateProgramBanner()
@@ -1312,6 +1313,7 @@ async function fetchScheduleDateRange() {
 async function fetchSchedule(date?: string) {
   const epoch = ++scheduleFetchEpoch
   scheduleLoading = true
+  scheduleRefreshQueued = false
   if (!schedule)
     scheduleStatus.textContent = '番組表データ取得中…'
   try {
@@ -1338,8 +1340,10 @@ async function fetchSchedule(date?: string) {
     if (epoch !== scheduleFetchEpoch) return
     scheduleStatus.textContent = '取得失敗'
   } finally {
-    if (epoch === scheduleFetchEpoch)
+    if (epoch === scheduleFetchEpoch) {
       scheduleLoading = false
+      if (scheduleRefreshQueued) refreshSchedule('programs')
+    }
   }
 }
 
@@ -1490,22 +1494,14 @@ function currentBroadcastDateString() {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
-function refreshScheduleClock() {
+function refreshSchedule(trigger: 'clock' | 'programs') {
   if (viewMode !== 'schedule') return
-  if (!schedule) {
+  // 取得中の番組更新はまとめて、日付選択の結果が確定してから再判定する。
+  if (trigger === 'programs' && scheduleLoading) scheduleRefreshQueued = true
+  if (shouldRefreshSchedule(schedule, scheduleSelectedDate, scheduleLoading, schedulePendingDate, trigger, Date.now()))
     fetchSchedule()
-    return
-  }
-  if (scheduleSelectedDate != null) {
+  else if (trigger === 'clock' && !scheduleLoading)
     renderSchedule()
-    return
-  }
-  const currentBroadcastDate = currentBroadcastDateString()
-  if (schedule.date !== currentBroadcastDate || schedulePendingDate) {
-    fetchSchedule()
-    return
-  }
-  renderSchedule()
 }
 
 function createScheduleProgram(program: ScheduleProgram, rangeStart: number, rangeEnd: number, cumPix: number[]) {
@@ -2435,6 +2431,6 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && !channelsStreamOpen()) fetchStatus()
 })
 setInterval(updateStageInfo, 1000)
-setInterval(refreshScheduleClock, 60000)
+setInterval(() => refreshSchedule('clock'), 60000)
 updateStageInfo()
 updateLoginUi()

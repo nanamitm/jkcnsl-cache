@@ -3,6 +3,7 @@ import {
   OWN_POST_MATCH_WINDOW_MS,
   OwnPostTracker,
   addDays,
+  shouldRefreshSchedule,
   applyStreamState,
   channelsStreamRetryDelay,
   formatCountdown,
@@ -157,6 +158,28 @@ describe('formatJst / formatCountdown / addDays', () => {
     expect(addDays('2026-12-31', 1)).toBe('2027-01-01')
     expect(addDays('2026-03-01', -1)).toBe('2026-02-28')
     expect(addDays('2028-02-28', 1)).toBe('2028-02-29')
+  })
+})
+
+describe('shouldRefreshSchedule', () => {
+  const day = { startAt: '2026-12-12T05:00:00+09:00', endAt: '2026-12-13T05:00:00+09:00', loaded: true }
+  const end = Date.parse('2026-12-12T20:00:00Z')
+
+  it('日付選択中・選択後は自動取得で上書きしない', () => {
+    for (const trigger of ['clock', 'programs'] as const) {
+      expect(shouldRefreshSchedule(null, null, true, null, trigger, end)).toBe(false)
+      expect(shouldRefreshSchedule(day, '2026-12-12', false, null, trigger, end)).toBe(false)
+    }
+  })
+
+  it('放送日の終了時刻から次の日を取得する', () => {
+    expect(shouldRefreshSchedule(day, null, false, null, 'clock', end - 1)).toBe(false)
+    expect(shouldRefreshSchedule(day, null, false, null, 'clock', end)).toBe(true)
+    expect(shouldRefreshSchedule(day, null, false, null, 'programs', end - 1)).toBe(true)
+  })
+
+  it('当日の番組表が未取得なら同じ放送日でも再試行する', () => {
+    expect(shouldRefreshSchedule({ ...day, loaded: false }, null, false, null, 'clock', end - 1)).toBe(true)
   })
 })
 
