@@ -70,6 +70,32 @@ public sealed class CommentStorageServiceTests : IDisposable
     private readonly string _file = Path.Combine(Path.GetTempPath(), "jkcnsl-notadir-" + Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public async Task Export_UsesExactHalfOpenBoundsForWholeSecondRows()
+    {
+        using var service = new CommentStorageService(
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["CommentStorage:DbPath"] = _file,
+            }).Build(), NullLogger<CommentStorageService>.Instance);
+        service.TryEnqueue("jk1", """{"chat":{"content":"test"}}"""u8.ToArray());
+        await service.StartAsync(CancellationToken.None);
+        await service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        async Task<List<CommentRow>> Read(DateTimeOffset from, DateTimeOffset to)
+        {
+            var rows = new List<CommentRow>();
+            await foreach (var row in service.ExportAsync(from, to, "jk1"))
+                rows.Add(row);
+            return rows;
+        }
+
+        var at = Assert.Single(await Read(DateTimeOffset.MinValue, DateTimeOffset.MaxValue)).ReceivedAt;
+        Assert.Single(await Read(at, at.AddTicks(1)));
+        Assert.Empty(await Read(at.AddTicks(1), at.AddSeconds(1)));
+        Assert.Empty(await Read(at.AddSeconds(-1), at));
+    }
+
+    [Fact]
     public async Task Start_WithUnusableDbPath_DoesNotFailOrBlockHostStartup()
     {
         // ディレクトリにしたい場所がファイルなので DB を作れない
@@ -87,6 +113,7 @@ public sealed class CommentStorageServiceTests : IDisposable
 
     public void Dispose()
     {
+        SqliteConnection.ClearAllPools();
         try { File.Delete(_file); } catch { }
     }
 }
