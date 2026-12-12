@@ -1,5 +1,5 @@
 // main.ts から切り出した、DOM・グローバル状態に依存しない処理（単体テストの対象）
-import type { ChannelInfo, ProgramInfo } from './types'
+import type { ChannelInfo, ProgramInfo, ScheduleResponse } from './types'
 
 // ---- 保存値の読み込み ----
 // 保存値が壊れていても（手で書き換えた・古い形式など）起動を止めず、既定値に戻す
@@ -111,6 +111,21 @@ export function formatCountdown(ms: number): string {
   if (h > 0) return `あと${h}時間${m}分`
   if (m > 0) return `あと${m}分${s}秒`
   return `あと${s}秒`
+}
+
+// 手動の日付選択や進行中の取得を自動更新で上書きしない。
+// 放送日の切り替えは端末のタイムゾーンに依存せず、API が返した期間で判断する。
+export function shouldRefreshSchedule(
+  schedule: Pick<ScheduleResponse, 'startAt' | 'endAt' | 'loaded'> | null,
+  selectedDate: string | null,
+  loading: boolean,
+  pendingDate: string | null,
+  trigger: 'clock' | 'programs',
+  now: number,
+) {
+  if (loading || selectedDate != null) return false
+  if (trigger === 'programs' || pendingDate || !schedule?.loaded) return true
+  return !(Date.parse(schedule.startAt) <= now && now < Date.parse(schedule.endAt))
 }
 
 export function addDays(dateStr: string, days: number): string {
