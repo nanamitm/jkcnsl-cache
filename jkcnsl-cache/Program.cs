@@ -242,12 +242,10 @@ StatusOnly(app.MapGet("/api/comments/export",
     }
     else if (!string.IsNullOrWhiteSpace(dateText))
     {
-        if (!DateOnly.TryParseExact(dateText, "yyyy-MM-dd",
-                System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.None, out var date))
+        if (!PublicApiGuards.TryParseDay(dateText, out var date))
         {
             ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
-            await ctx.Response.WriteAsJsonAsync(new { error = "date は yyyy-MM-dd 形式で指定してください" });
+            await ctx.Response.WriteAsJsonAsync(new { error = "date は翌日まで表現できる yyyy-MM-dd 形式で指定してください" });
             return;
         }
         from = new DateTimeOffset(date.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
@@ -342,9 +340,8 @@ app.MapGet("/api/programs/schedule", (HttpContext ctx, ProgramInfoService progra
     var dateText = ctx.Request.Query["date"].ToString();
     if (!string.IsNullOrWhiteSpace(dateText))
     {
-        if (!DateOnly.TryParseExact(dateText, "yyyy-MM-dd", CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out var parsed))
-            return Results.BadRequest(new { error = "date は yyyy-MM-dd 形式の放送日で指定してください" });
+        if (!programInfoService.TryParseBroadcastDate(dateText, out var parsed))
+            return Results.BadRequest(new { error = "date は開始・終了時刻を表現できる yyyy-MM-dd 形式の放送日で指定してください" });
         broadcastDate = parsed;
     }
 

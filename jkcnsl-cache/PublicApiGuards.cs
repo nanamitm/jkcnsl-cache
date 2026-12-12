@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -7,6 +8,11 @@ namespace jkcnsl_cache;
 // 公開 API の入口で使う小さな検証・制限の部品（Program.cs から使う）
 public static class PublicApiGuards
 {
+    // 日単位の API は翌日の境界を終了時刻にする。
+    public static bool TryParseDay(string text, out DateOnly date) =>
+        DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture,
+            DateTimeStyles.None, out date) && date < DateOnly.MaxValue;
+
     // 長さの違いも含めて比較時間が変わらないよう、両方をハッシュしてから比べる
     public static bool ApiKeysEqual(string left, string right)
     {
