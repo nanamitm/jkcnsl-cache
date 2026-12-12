@@ -77,10 +77,6 @@ public sealed class CommentStorageServiceTests : IDisposable
             {
                 ["CommentStorage:DbPath"] = _file,
             }).Build(), NullLogger<CommentStorageService>.Instance);
-        service.TryEnqueue("jk1", """{"chat":{"content":"test"}}"""u8.ToArray());
-        await service.StartAsync(CancellationToken.None);
-        await service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
-
         async Task<List<CommentRow>> Read(DateTimeOffset from, DateTimeOffset to)
         {
             var rows = new List<CommentRow>();
@@ -89,7 +85,16 @@ public sealed class CommentStorageServiceTests : IDisposable
             return rows;
         }
 
-        var at = Assert.Single(await Read(DateTimeOffset.MinValue, DateTimeOffset.MaxValue)).ReceivedAt;
+        service.TryEnqueue("jk1", """{"chat":{"content":"test"}}"""u8.ToArray());
+        await service.StartAsync(CancellationToken.None);
+        // 起動直後に止めると .NET 10 では保存処理が一度も動かないことがあるため、書き込みを待ってから止める
+        List<CommentRow> all = [];
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while ((all = await Read(DateTimeOffset.MinValue, DateTimeOffset.MaxValue)).Count == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        await service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        var at = Assert.Single(all).ReceivedAt;
         Assert.Single(await Read(at, at.AddTicks(1)));
         Assert.Empty(await Read(at.AddTicks(1), at.AddSeconds(1)));
         Assert.Empty(await Read(at.AddSeconds(-1), at));
