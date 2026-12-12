@@ -1,6 +1,6 @@
 import QtQuick
 import QtTest
-import "../../jkcnsl-cache/android/qml" as App
+import "../../qml" as App
 
 TestCase {
     name: "ScheduleDate"
