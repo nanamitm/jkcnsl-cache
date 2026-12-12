@@ -70,6 +70,37 @@ public sealed class CommentStorageServiceTests : IDisposable
     private readonly string _file = Path.Combine(Path.GetTempPath(), "jkcnsl-notadir-" + Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public async Task Export_UsesExactHalfOpenBoundsForWholeSecondRows()
+    {
+        using var service = new CommentStorageService(
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["CommentStorage:DbPath"] = _file,
+            }).Build(), NullLogger<CommentStorageService>.Instance);
+        async Task<List<CommentRow>> Read(DateTimeOffset from, DateTimeOffset to)
+        {
+            var rows = new List<CommentRow>();
+            await foreach (var row in service.ExportAsync(from, to, "jk1"))
+                rows.Add(row);
+            return rows;
+        }
+
+        service.TryEnqueue("jk1", """{"chat":{"content":"test"}}"""u8.ToArray());
+        await service.StartAsync(CancellationToken.None);
+        // 起動直後に止めると .NET 10 では保存処理が一度も動かないことがあるため、書き込みを待ってから止める
+        List<CommentRow> all = [];
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while ((all = await Read(DateTimeOffset.MinValue, DateTimeOffset.MaxValue)).Count == 0 && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        await service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        var at = Assert.Single(all).ReceivedAt;
+        Assert.Single(await Read(at, at.AddTicks(1)));
+        Assert.Empty(await Read(at.AddTicks(1), at.AddSeconds(1)));
+        Assert.Empty(await Read(at.AddSeconds(-1), at));
+    }
+
+    [Fact]
     public async Task Start_WithUnusableDbPath_DoesNotFailOrBlockHostStartup()
     {
         // ディレクトリにしたい場所がファイルなので DB を作れない
@@ -87,6 +118,7 @@ public sealed class CommentStorageServiceTests : IDisposable
 
     public void Dispose()
     {
+        SqliteConnection.ClearAllPools();
         try { File.Delete(_file); } catch { }
     }
 }

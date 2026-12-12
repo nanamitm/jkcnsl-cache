@@ -132,8 +132,8 @@ public sealed class CommentStorageService : BackgroundService
             : "SELECT id, received_at, channel, no, date, user_id, anonymity, mail, content " +
               "FROM comments WHERE received_at >= $from AND received_at < $to AND channel = $ch " +
               "ORDER BY received_at, id";
-        cmd.Parameters.AddWithValue("$from", from.ToUnixTimeSeconds());
-        cmd.Parameters.AddWithValue("$to", to.ToUnixTimeSeconds());
+        cmd.Parameters.AddWithValue("$from", CeilingUnixSeconds(from));
+        cmd.Parameters.AddWithValue("$to", CeilingUnixSeconds(to));
         if (channel is not null)
             cmd.Parameters.AddWithValue("$ch", channel);
 
@@ -152,6 +152,10 @@ public sealed class CommentStorageService : BackgroundService
                 reader.GetString(8));
         }
     }
+
+    // received_at は整数秒。開始以上・終了未満の比較を保つには両端とも切り上げる。
+    private static long CeilingUnixSeconds(DateTimeOffset value) =>
+        value.ToUnixTimeSeconds() + (value.UtcTicks % TimeSpan.TicksPerSecond == 0 ? 0 : 1);
 
     private void InsertBatch(SqliteConnection conn, List<CommentEntry> batch)
     {
