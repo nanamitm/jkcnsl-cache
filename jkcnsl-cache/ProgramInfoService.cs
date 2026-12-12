@@ -156,6 +156,14 @@ public sealed class ProgramInfoService : BackgroundService
         }),
     };
 
+    internal bool TryParseBroadcastDate(string text, out DateOnly date)
+    {
+        if (!PublicApiGuards.TryParseDay(text, out date)) return false;
+        // 最小日の午前5時はタイムゾーンによって UTC の表現範囲より前になる。
+        return date != DateOnly.MinValue ||
+            _timeZone.GetUtcOffset(date.ToDateTime(new TimeOnly(5, 0))) <= TimeSpan.FromHours(5);
+    }
+
     public object CreateSchedulePayload(DateOnly? requestedBroadcastDate)
     {
         var broadcastDate = requestedBroadcastDate ?? GetBroadcastDate(DateTimeOffset.UtcNow);

@@ -116,6 +116,20 @@ public sealed class ProgramInfoServiceTests : IDisposable
             new EpgStorageService(config, NullLogger<EpgStorageService>.Instance), _handler);
     }
 
+    [Theory]
+    [InlineData("0001-01-01", true, false)]
+    [InlineData("0001-01-02", true, true)]
+    [InlineData("2026-02-29", false, false)]
+    [InlineData("9999-12-30", true, true)]
+    [InlineData("9999-12-31", false, false)]
+    public void DayQueries_RequireRepresentableBoundaries(string text, bool utcDay, bool tokyoDay)
+    {
+        Assert.Equal(utcDay, PublicApiGuards.TryParseDay(text, out _));
+        using var service = Create();
+        Assert.Equal(tokyoDay, service.TryParseBroadcastDate(text, out var date));
+        if (tokyoDay) ScheduleTitles(service, date);
+    }
+
     // スケジュール API の結果から、チャンネルごとの番組名を取り出す
     private static Dictionary<string, string[]> ScheduleTitles(ProgramInfoService service, DateOnly date)
     {
