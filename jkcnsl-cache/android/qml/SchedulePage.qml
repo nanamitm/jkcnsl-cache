@@ -17,7 +17,9 @@ Page {
     readonly property int  totalMins:   1440
 
     // 選択日・放送開始時刻
-    property string selectedDate: Qt.formatDate(new Date(Date.now() - 5 * 3600 * 1000), "yyyy-MM-dd")
+    // 空文字は「今日」。放送日の判定はサーバーに任せる。
+    property string selectedDate: ""
+    readonly property string displayDate: selectedDate || scheduleService.scheduleData.date || ""
     property int    startHour:    5
 
     // 表示中の放送日の開始・終了時刻 (ms)
@@ -27,7 +29,8 @@ Page {
             const parsed = new Date(d.startAt).getTime()
             if (!isNaN(parsed)) return parsed
         }
-        const p = selectedDate.split("-")
+        if (!displayDate) return NaN
+        const p = displayDate.split("-")
         return new Date(+p[0], +p[1] - 1, +p[2], startHour, 0, 0, 0).getTime()
     }
     readonly property double gridEndMs: {
@@ -92,6 +95,10 @@ Page {
         bsFilter = 0
         selectedGenres = {}
     }
+    function showToday() {
+        if (selectedDate) selectedDate = ""
+        else reload()
+    }
     function reload() {
         if (settings.serverUrl.length > 0)
             scheduleService.fetch(settings.serverUrl, selectedDate)
@@ -102,7 +109,7 @@ Page {
     // 端末のローカル日付から作ると、端末が JST 以外のとき番組枠とずれる
     function calcNowX() {
         const now = Date.now()
-        if (now < gridStartMs || now >= gridEndMs) return -1
+        if (!(gridStartMs <= now && now < gridEndMs)) return -1
         return Math.round((now - gridStartMs) / 60000 * pxPerMin)
     }
     function updateNowX(scrollToNow) {
@@ -112,7 +119,14 @@ Page {
                 Math.max(0, nowX - gridFlick.width * 0.3))
     }
 
-    Timer { interval: 60000; running: true; repeat: true; onTriggered: root.updateNowX(false) }
+    Timer {
+        interval: 60000; running: true; repeat: true
+        onTriggered: {
+            root.updateNowX(false)
+            if (!root.selectedDate && !scheduleService.loading && Date.now() >= root.gridEndMs)
+                root.reload()
+        }
+    }
 
     // ─── 日付ナビ (ヘッダー) ──────────────────────────────────────────
     header: ToolBar {
@@ -128,17 +142,18 @@ Page {
                     color: root.clr.text
                     strokeWidth: 2.2
                 }
-                onClicked: root.selectedDate = root.shiftDate(root.selectedDate, -1)
+                enabled: root.displayDate.length > 0
+                onClicked: root.selectedDate = root.shiftDate(root.displayDate, -1)
             }
 
             Label {
-                text: root.selectedDate
+                text: root.displayDate || "今日"
                 font.pixelSize: 15; font.weight: Font.Medium
                 color: root.clr.text; horizontalAlignment: Text.AlignHCenter
                 Layout.fillWidth: true
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: root.selectedDate = Qt.formatDate(new Date(Date.now() - 5 * 3600 * 1000), "yyyy-MM-dd")
+                    onClicked: root.showToday()
                 }
             }
 
@@ -148,7 +163,8 @@ Page {
                     color: root.clr.text
                     strokeWidth: 2.2
                 }
-                onClicked: root.selectedDate = root.shiftDate(root.selectedDate, +1)
+                enabled: root.displayDate.length > 0
+                onClicked: root.selectedDate = root.shiftDate(root.displayDate, +1)
             }
 
             // フィルターボタン
