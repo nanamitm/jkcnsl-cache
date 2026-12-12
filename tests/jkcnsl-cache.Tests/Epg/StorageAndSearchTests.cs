@@ -39,7 +39,23 @@ public sealed class EpgStorageServiceTests : IDisposable
 
         var (earliest, latest) = storage.GetDateRange();
         Assert.Equal(saved.ToUnixTimeSeconds(), earliest!.Value.ToUnixTimeSeconds());
-        Assert.Equal(imported.ToUnixTimeSeconds(), latest!.Value.ToUnixTimeSeconds());
+        Assert.Equal(imported.AddHours(1).ToUnixTimeSeconds() - 1, latest!.Value.ToUnixTimeSeconds());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void DateRange_LastSecondMatchesScheduleAtBroadcastBoundary(int secondsPastFive)
+    {
+        var storage = Create();
+        var boundary = new DateTimeOffset(2026, 6, 26, 5, 0, 0, TimeSpan.FromHours(9));
+        var end = boundary.AddSeconds(secondsPastFive);
+        storage.SavePrograms("jk1", [P("early", end.AddHours(-1))]);
+
+        var (_, latest) = storage.GetDateRange();
+        Assert.Equal(end.AddSeconds(-1), latest);
+        var nextDay = storage.QueryPrograms(boundary, boundary.AddDays(1));
+        Assert.Equal(nextDay.ContainsKey("jk1"), latest >= boundary);
     }
 
     [Fact]

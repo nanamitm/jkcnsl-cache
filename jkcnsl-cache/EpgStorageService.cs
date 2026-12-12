@@ -128,10 +128,10 @@ public sealed class EpgStorageService : BackgroundService
         {
             using var conn = OpenConnection(readOnly: true);
             using var cmd = conn.CreateCommand();
-            // 外部インポートだけで入った日付も範囲に含める
+            // 保存・取り込み両方の番組が占める最初と最後の秒。終了時刻ちょうどは番組に含めない。
             cmd.CommandText =
-                "SELECT MIN(start_at), MAX(start_at) FROM (" +
-                "SELECT start_at FROM epg_programs UNION ALL SELECT start_at FROM epg_import_programs)";
+                "SELECT MIN(start_at), MAX(end_at) - 1 FROM (" +
+                "SELECT start_at, end_at FROM epg_programs UNION ALL SELECT start_at, end_at FROM epg_import_programs)";
             using var reader = cmd.ExecuteReader();
             if (!reader.Read() || reader.IsDBNull(0)) return (null, null);
             return (
